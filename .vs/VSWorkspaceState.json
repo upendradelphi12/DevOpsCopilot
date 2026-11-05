@@ -1,0 +1,12 @@
+{
+  "ExpandedNodes": [
+    "",
+    "\\.github",
+    "\\public",
+    "\\server",
+    "\\src",
+    "\\tests"
+  ],
+  "SelectedNode": "\\src\\App.css",
+  "PreviewInSolutionExplorer": false
+}

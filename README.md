@@ -2,6 +2,16 @@
 
 A React, TypeScript, and Node.js dashboard prototype for live GitHub repository/security data and demo Azure DevOps data.
 
+## Table of Contents
+
+- [Run locally](#run-locally)
+- [GitHub token permissions](#github-token-permissions)
+- [Data and behavior](#data-and-behavior)
+- [Token handling](#token-handling)
+- [Checks](#checks)
+- [Contributing](#contributing)
+- [License](#license)
+
 ## Run locally
 
 ```bash
@@ -54,3 +64,19 @@ Enter each provider PAT once after signing in. The backend encrypts it with AES-
 npm run lint
 npm run build
 ```
+
+## Contributing
+
+We welcome contributions to DevSecOps Copilot! If you would like to contribute, please follow these steps:
+
+1. Fork the repository.
+2. Create a new branch for your feature or bug fix.
+3. Make your changes and commit them with clear messages.
+4. Push your branch to your forked repository.
+5. Open a pull request detailing your changes.
+
+Please ensure that your code adheres to the project's coding standards and includes appropriate tests.
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
