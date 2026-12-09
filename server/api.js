@@ -1,15 +1,29 @@
 import 'dotenv/config'
 import crypto from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
-import { dirname } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { DatabaseSync } from 'node:sqlite'
 import nodemailer from 'nodemailer'
 
-const port = Number(process.env.API_PORT || 3001)
 const isProduction = process.env.NODE_ENV === 'production'
+const port = Number(process.env.PORT || process.env.API_PORT || 3001)
+const frontendRoot = resolve(fileURLToPath(new URL('../dist', import.meta.url)))
+const contentTypes = {
+  '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.txt': 'text/plain; charset=utf-8',
+  '.webp': 'image/webp',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+}
 const sessionCookie = 'devsecops_session'
 const sessionLifetime = 8 * 60 * 60 * 1000
 const resetLifetime = 10 * 60 * 1000
@@ -721,6 +735,33 @@ async function getOrProvisionEntraUser(identity) {
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url || '/', `http://${request.headers.host || '127.0.0.1'}`)
   if (!url.pathname.startsWith('/api/')) {
+    if (isProduction && existsSync(join(frontendRoot, 'index.html'))) {
+      let requestedPath
+      try {
+        requestedPath = resolve(frontendRoot, `.${decodeURIComponent(url.pathname)}`)
+      } catch {
+        sendJson(response, 400, { error: 'Invalid path.' })
+        return
+      }
+      if (requestedPath !== frontendRoot && !requestedPath.startsWith(`${frontendRoot}${sep}`)) {
+        sendJson(response, 404, { error: 'Not found' })
+        return
+      }
+      let filePath = requestedPath
+      try {
+        if (!statSync(filePath).isFile()) filePath = join(frontendRoot, 'index.html')
+      } catch {
+        filePath = join(frontendRoot, 'index.html')
+      }
+      const extension = extname(filePath).toLowerCase()
+      response.writeHead(200, {
+        'Content-Type': contentTypes[extension] || 'application/octet-stream',
+        'Cache-Control': filePath.endsWith('.html') ? 'no-cache' : 'public, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+      })
+      createReadStream(filePath).pipe(response)
+      return
+    }
     sendJson(response, 404, { error: 'Not found' })
     return
   }
@@ -1389,6 +1430,11 @@ const server = http.createServer(async (request, response) => {
         }
       }
     }
+    if (!session) {
+      clearSessionCookie(response)
+      sendJson(response, 200, { user: null })
+      return
+    }
     sendJson(response, 200, {
       user: session.user,
       authProvider: session.entraIdentity ? 'entra' : 'local',
@@ -1628,6 +1674,7 @@ const server = http.createServer(async (request, response) => {
   sendJson(response, 404, { error: 'Not found' })
 })
 
-server.listen(port, '127.0.0.1', () => {
-  console.log(`GitHub API proxy listening on http://127.0.0.1:${port}`)
+const host = isProduction ? '0.0.0.0' : '127.0.0.1'
+server.listen(port, host, () => {
+  console.log(`GitHub API proxy listening on http://${host}:${port}`)
 })

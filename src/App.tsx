@@ -273,7 +273,7 @@ function AuthScreen({ onAccountLogin }: { onAccountLogin: (name: string) => void
           </form>
           {mode === 'login' && <>
             <div className="auth-divider"><span />OR<span /></div>
-            <button className="provider-button entra-button" type="button" onClick={() => { window.location.assign(import.meta.env.DEV ? '/api/auth/entra/start' : '/.auth/login/aad?post_login_redirect_uri=/') }}>
+            <button className="provider-button entra-button" type="button" onClick={() => { window.location.assign(import.meta.env.DEV ? '/api/auth/entra/start' : '/.auth/login/aad?post_login_redirect_uri=%2F') }}>
               <svg aria-hidden="true" viewBox="0 0 21 21"><rect x="1" y="1" width="9" height="9" fill="#f25022"/><rect x="11" y="1" width="9" height="9" fill="#7fba00"/><rect x="1" y="11" width="9" height="9" fill="#00a4ef"/><rect x="11" y="11" width="9" height="9" fill="#ffb900"/></svg>
               Sign in with Microsoft
             </button>

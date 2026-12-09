@@ -5,6 +5,7 @@ A React, TypeScript, and Node.js dashboard prototype for live GitHub repository/
 ## Table of Contents
 
 - [Run locally](#run-locally)
+- [Container deployment](#container-deployment)
 - [GitHub token permissions](#github-token-permissions)
 - [Data and behavior](#data-and-behavior)
 - [Token handling](#token-handling)
@@ -23,7 +24,7 @@ Copy `.env.example` to `.env` and configure Gmail before testing password recove
 
 Only usernames with an account already created in this app can sign in. Provider PATs connect GitHub or Azure DevOps to an already signed-in account; a provider token alone cannot create a DevSecOps Copilot login session.
 
-For local Microsoft sign-in, register a Microsoft Entra application as a **Web** app with the redirect URI `http://127.0.0.1:3001/api/auth/entra/callback`. Add delegated Microsoft Graph `User.Read` permission and create a client secret. Put `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, and `ENTRA_CLIENT_SECRET` in the ignored `.env` file; optionally set `ENTRA_REDIRECT_URI` and `APP_ORIGIN` if you use different local ports. Start the app with `npm run dev`. The client secret is used only by the backend and must never be added to frontend code or committed. This local authorization-code flow uses PKCE and Microsoft Graph to identify the signed-in user. The deployed App Service continues to use its configured App Service Authentication provider.
+For local Microsoft sign-in, register a Microsoft Entra application as a **Web** app with the redirect URI `http://127.0.0.1:3001/api/auth/entra/callback`. Add delegated Microsoft Graph `User.Read` permission and create a client secret. Put `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, and `ENTRA_CLIENT_SECRET` in the ignored `.env` file; optionally set `ENTRA_REDIRECT_URI` and `APP_ORIGIN` if using different local ports. Local development uses the backend authorization-code flow with PKCE. In Azure, the production sign-in uses App Service Authentication with the `/.auth/login/aad` route; register `https://<app-host>/.auth/login/aad/callback` and configure the client secret through App Service settings. The production enterprise app requires assignment and grants access only to the `SG-DevOpsCopilot` security group. Do not expose client secrets in frontend code or commit them.
 
 For password recovery, choose **Forgot password?**, enter the account email, and use the emailed 4-digit PIN with a new password. The PIN expires after 10 minutes, can be attempted five times, and is stored only as a keyed hash. Gmail uses `smtp.gmail.com`, port `587`, and `SMTP_SECURE=false` (STARTTLS is negotiated by Nodemailer). Set a random `RESET_PIN_SECRET` with at least 32 characters. SMTP credentials and reset secrets belong only in the ignored `.env` file.
 
@@ -34,6 +35,14 @@ To connect Azure DevOps, select **Azure DevOps** under **Connected Sources**, en
 To publish code quality from SonarCloud, select **SonarCloud** under **Connected Sources** and enter the SonarCloud organization key, project key, and a user token that can browse the project. The backend validates access, stores the token encrypted, and displays the latest quality gate, bugs, vulnerabilities, code smells, coverage, and duplication metrics. This dashboard reads the latest SonarCloud analysis; it does not check out or scan source code itself. Connect SonarCloud before generating a workflow to include SonarScanner analysis steps. For GitHub Actions, add the token as the repository secret `SONAR_TOKEN`. For Azure Pipelines, create a SonarCloud service connection named `SonarCloud` and authorize it for the generated pipeline. The CI scan publishes new results to SonarCloud, and the dashboard refreshes them on demand or through auto-sync.
 
 In **AI Agent**, connect an Azure subscription separately to load live Azure Resource Manager inventory. Provide the tenant ID, application (client) ID, subscription ID, and client secret for an Entra ID service principal. Assign the service principal **Reader** access on the subscription so the app can list the subscription and its resources. The client secret is sent only to the backend and stored encrypted in the local SQLite database using the provider-token key; it is not returned to the browser. The AI Deployment form then uses the connected subscription's actual resource groups and matching Virtual Machine, App Service, Container Apps, or AKS resources. Resource inventory can be refreshed manually or with the five-minute auto-sync setting. This integration reads inventory only; generated pipelines still require their own Azure deployment credentials and do not deploy resources from this dashboard.
+
+## Container deployment
+
+The multi-stage `Dockerfile` builds the Vite frontend and runs it with the Node API on port `8080`. For a local image, use `docker build -t devsecops-copilot:latest .` and run the container with port `8080` published. The image excludes `.env`, local SQLite data, and provider encryption keys. Supply secrets as runtime environment variables, never as Docker build arguments or image layers.
+
+For Azure App Service, build and push the image with `az acr build --registry <registry-name> --image devsecops-copilot:<tag> .`. Give the App Service managed identity the registry's **AcrPull** role, configure App Service to use that identity for image pulls, and set `WEBSITES_PORT=8080`, `PORT=8080`, and `WEBSITES_ENABLE_APP_SERVICE_STORAGE=true`. The application database and provider key default to `/home/data`; retain that path on persistent App Service storage and keep `PROVIDER_TOKEN_ENCRYPTION_KEY` stable across restarts if using an external key. Enter SMTP and Microsoft Entra secrets in App Service application settings. Production access is restricted by requiring assignment to the `SG-DevOpsCopilot` Entra group; maintain the group assignment on the enterprise application when deploying to another App Service.
+
+The configured Azure deployment targets are the `devopscopilotacr` registry (`devopscopilotacr-dvfgdkabhecca6gu.azurecr.io`) and the `devopscopilot` App Service in resource group `az-copilotAgent`. Use these targets for subsequent container builds and deployments unless the deployment owner selects a different environment.
 
 ## GitHub token permissions
 

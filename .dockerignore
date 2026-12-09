@@ -1,0 +1,9 @@
+.git
+.github
+.vscode
+node_modules
+dist
+data
+.env
+.env.*
+npm-debug.log*
