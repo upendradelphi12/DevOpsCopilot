@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   Activity, AlertTriangle, ArrowDown, ArrowRight, ArrowUpRight, Bell,
   Check, ChevronDown, ChevronRight, CircleHelp, Clock3, Cloud, Code2, KeyRound, Mail,
@@ -7,6 +7,10 @@ import {
 } from 'lucide-react'
 import './App.css'
 import './live.css'
+import './azure-resources.css'
+import './account-dialog.css'
+import './scan-controls.css'
+import './sonarcloud.css'
 
 type Section = 'Overview' | 'Repositories' | 'Findings' | 'Pull requests'
 type FindingSeverity = 'Critical' | 'High' | 'Medium' | 'Low'
@@ -15,9 +19,27 @@ type LiveRepository = { id: number; name: string; fullName: string; owner: strin
 type LiveFinding = { kind: string; repo: string; repoUrl: string; number?: number; created_at?: string; updated_at?: string; rule?: { description?: string; security_severity_level?: string; severity?: string }; security_advisory?: { summary?: string; severity?: string }; secret_type?: string; secret_type_display_name?: string; most_recent_instance?: { location?: { path?: string } }; manifest_path?: string }
 type LivePullRequest = { id: number; number: number; title: string; repo: string; htmlUrl: string; author: string; avatarUrl: string; branch: string; createdAt: string; draft: boolean }
 type GitHubData = { repos: LiveRepository[]; findings: LiveFinding[]; pullRequests: LivePullRequest[]; scannedRepositoryCount: number; totalRepositoryCount: number; unavailable: string[]; syncedAt: string }
+type SonarCloudData = { organization: string; projectKey: string; projectName: string; projectUrl: string; qualityGate: string; conditions: { metric: string; status: string; comparator?: string; errorThreshold?: string; actualValue?: string }[]; measures: { bugs: number; vulnerabilities: number; codeSmells: number; coverage: number | null; duplicatedLinesDensity: number | null; linesOfCode: number; reliabilityRating: string | null; securityRating: string | null; maintainabilityRating: string | null }; analyzedAt: string | null; syncedAt: string }
 type AzureLiveRepository = { id: string; name: string; fullName: string; owner: string; url: string; private: boolean; language: string; updatedAt: string; defaultBranch: string; archived: boolean; fork: boolean; provider: 'Azure DevOps'; project: string }
 type AzureLivePullRequest = { id: number; number: number; title: string; repo: string; repositoryId: string; project: string; projectId: string; organization: string; htmlUrl: string; author: string; branch: string; createdAt: string; status: string; isDraft: boolean }
 type AzureData = { organization: string; projects: { id: string; name: string; state: string }[]; repos: AzureLiveRepository[]; pullRequests: AzureLivePullRequest[]; totalRepositoryCount: number; scannedRepositoryCount: number; unavailable: string[]; syncedAt: string }
+type AzureResource = { id: string; name: string; type: string; resourceGroup: string; location: string }
+type AzureResourceInventory = { subscription: { id: string; name: string }; resources: AzureResource[]; resourceGroups: string[]; syncedAt: string }
+const azureResourceTypeByServiceType: Record<string, string> = {
+  'Virtual Machine': 'microsoft.compute/virtualmachines',
+  'App Service': 'microsoft.web/sites',
+  'Container Apps': 'microsoft.app/containerapps',
+  AKS: 'microsoft.containerservice/managedclusters',
+}
+function azureDeploymentTarget(inventory: AzureResourceInventory) {
+  const supportedResource = inventory.resources.find((resource) => Object.values(azureResourceTypeByServiceType).includes(resource.type.toLowerCase()))
+  const serviceType = supportedResource && Object.entries(azureResourceTypeByServiceType).find(([, resourceType]) => resourceType === supportedResource.type.toLowerCase())?.[0]
+  return {
+    azureSubscription: inventory.subscription.id,
+    resourceGroup: supportedResource?.resourceGroup || inventory.resourceGroups[0] || '',
+    ...(supportedResource && serviceType ? { deploymentServiceType: serviceType, serviceName: supportedResource.name } : {}),
+  }
+}
 type PullRequestRow = typeof initialPullRequests[number] & { url?: string; pullNumber?: number; provider?: 'GitHub' | 'Azure DevOps'; projectId?: string; repositoryId?: string }
 type AppNotification = { id: string; title: string; detail: string; createdAt: string; read: boolean; level: 'success' | 'warning' }
 type IdentityUser = { id: string; username: string; email: string; groups: string[]; role: 'reader' | 'admin' }
@@ -188,7 +210,7 @@ function AuthScreen({ onAccountLogin }: { onAccountLogin: (name: string) => void
       const response = await fetch(`/api/auth/${mode === 'signup' ? 'signup' : 'login'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(mode === 'signup' ? { username, email, password } : { username, password }),
+        body: JSON.stringify(mode === 'signup' ? { username, email, password } : { identifier: username, password }),
       })
       const result = await response.json() as { user?: { username: string }; message?: string; error?: string }
       if (!response.ok) throw new Error(result.error || 'Could not authenticate this account.')
@@ -231,9 +253,9 @@ function AuthScreen({ onAccountLogin }: { onAccountLogin: (name: string) => void
         {forgotOpen ? <PasswordResetFlow onBack={() => setForgotOpen(false)} /> : <div className="auth-form-wrap">
           <div className="form-kicker">{mode === 'login' ? 'WELCOME BACK' : 'GET STARTED'}</div>
           <h2>{mode === 'login' ? 'Sign in to your workspace' : 'Create your account'}</h2>
-          <p className="form-description">{mode === 'login' ? 'Enter your username and password to continue.' : 'Choose a username, password, and recovery email.'}</p>
+          <p className="form-description">{mode === 'login' ? 'Enter your username or email and password to continue.' : 'Choose a username, password, and recovery email.'}</p>
           <form onSubmit={submit}>
-            <label>Username<input required autoComplete="username" minLength={3} maxLength={32} value={username} onChange={(event) => setUsername(event.target.value)} placeholder="jordan.lee" /></label>
+            <label>{mode === 'login' ? 'Username or email' : 'Username'}<input required type="text" autoComplete="username" minLength={mode === 'signup' ? 3 : undefined} maxLength={mode === 'signup' ? 32 : 254} value={username} onChange={(event) => setUsername(event.target.value)} placeholder={mode === 'login' ? 'jordan.lee or you@company.com' : 'jordan.lee'} /></label>
             {mode === 'signup' && <label>Recovery email<input required type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@company.com" /></label>}
             <label>Password<input required type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={8} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} placeholder={mode === 'login' ? 'Enter your password' : 'At least 8 characters'} /></label>
             {accountError && <span className="pat-error" role="alert">{accountError}</span>}
@@ -256,9 +278,20 @@ function App() {
   const [azureOrganization, setAzureOrganization] = useState('')
   const [authLoading, setAuthLoading] = useState(true)
   const [liveData, setLiveData] = useState<GitHubData | null>(null)
+  const [sonarCloudConnected, setSonarCloudConnected] = useState(false)
+  const [sonarCloudData, setSonarCloudData] = useState<SonarCloudData | null>(null)
+  const [sonarCloudLoading, setSonarCloudLoading] = useState(false)
+  const [sonarCloudError, setSonarCloudError] = useState('')
   const [azureData, setAzureData] = useState<AzureData | null>(null)
+  const [azureResourceManagerConnected, setAzureResourceManagerConnected] = useState(false)
+  const [azureSubscriptionName, setAzureSubscriptionName] = useState('')
+  const [azureResourceInventory, setAzureResourceInventory] = useState<AzureResourceInventory | null>(null)
+  const [azureResourceLoading, setAzureResourceLoading] = useState(false)
+  const [azureResourceError, setAzureResourceError] = useState('')
   const [liveDataLoading, setLiveDataLoading] = useState(false)
   const [azureDataLoading, setAzureDataLoading] = useState(false)
+  const liveScanController = useRef<AbortController | null>(null)
+  const azureScanController = useRef<AbortController | null>(null)
   const [liveDataError, setLiveDataError] = useState('')
   const [azureDataError, setAzureDataError] = useState('')
   const [section, setSection] = useState<Section>('Overview')
@@ -287,6 +320,8 @@ function App() {
     deploymentServiceType: 'App Service',
     serviceName: 'payments-api-prod',
   })
+  const [azureCredentials, setAzureCredentials] = useState({ tenantId: '', clientId: '', subscriptionId: '', clientSecret: '' })
+  const [azureResourceConnecting, setAzureResourceConnecting] = useState(false)
   const [generatedPipeline, setGeneratedPipeline] = useState('')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
@@ -300,6 +335,12 @@ function App() {
   const [dashboardAzureToken, setDashboardAzureToken] = useState('')
   const [dashboardAzureError, setDashboardAzureError] = useState('')
   const [dashboardAzureConnecting, setDashboardAzureConnecting] = useState(false)
+  const [sonarCloudDialogOpen, setSonarCloudDialogOpen] = useState(false)
+  const [sonarCloudOrganizationInput, setSonarCloudOrganizationInput] = useState('')
+  const [sonarCloudProjectKeyInput, setSonarCloudProjectKeyInput] = useState('')
+  const [sonarCloudTokenInput, setSonarCloudTokenInput] = useState('')
+  const [sonarCloudConnectError, setSonarCloudConnectError] = useState('')
+  const [sonarCloudConnecting, setSonarCloudConnecting] = useState(false)
   const [autoSync, setAutoSync] = useState(() => localStorage.getItem('devsecops.autoSync') === 'true')
   const [compactRows, setCompactRows] = useState(() => localStorage.getItem('devsecops.compactRows') === 'true')
   const [clockNow, setClockNow] = useState(() => new Date())
@@ -308,7 +349,7 @@ function App() {
     fetch('/api/session')
       .then(async (response) => {
         if (!response.ok) throw new Error('Unable to restore GitHub session')
-        return response.json() as Promise<{ user: { name?: string; username?: string; login?: string } | null; githubConnected?: boolean; azureConnected?: boolean; azureOrganization?: string | null }>
+        return response.json() as Promise<{ user: { name?: string; username?: string; login?: string } | null; githubConnected?: boolean; azureConnected?: boolean; azureOrganization?: string | null; sonarCloudConnected?: boolean; sonarCloudOrganization?: string | null; sonarCloudProjectKey?: string | null; azureResourceManagerConnected?: boolean; azureSubscriptionName?: string | null }>
       })
       .then((session) => {
         if (session.user) {
@@ -317,6 +358,11 @@ function App() {
           setGithubConnected(Boolean(session.githubConnected))
           setAzureConnected(Boolean(session.azureConnected))
           setAzureOrganization(session.azureOrganization || '')
+          setAzureResourceManagerConnected(Boolean(session.azureResourceManagerConnected))
+          setAzureSubscriptionName(session.azureSubscriptionName || '')
+          setSonarCloudConnected(Boolean(session.sonarCloudConnected))
+          setSonarCloudOrganizationInput(session.sonarCloudOrganization || '')
+          setSonarCloudProjectKeyInput(session.sonarCloudProjectKey || '')
           if (session.githubConnected) setLiveDataLoading(true)
           if (session.azureConnected) setAzureDataLoading(true)
         }
@@ -335,87 +381,273 @@ function App() {
   }
 
   async function refreshLiveData(notify = true) {
+    if (liveScanController.current) return
+    const controller = new AbortController()
+    liveScanController.current = controller
     setLiveDataLoading(true)
     setLiveDataError('')
     try {
-      const response = await fetch('/api/github/data')
+      const response = await fetch('/api/github/data', { signal: controller.signal })
       const result = await response.json() as GitHubData & { error?: string }
       if (!response.ok) throw new Error(result.error || 'Could not load GitHub data.')
       setLiveData(result)
-      if (notify) addNotification('GitHub sync completed', `${result.totalRepositoryCount} repositories and ${result.pullRequests.length} open pull requests loaded.`)
+      if (notify) addNotification('GitHub scan completed', `${result.totalRepositoryCount} repositories and ${result.pullRequests.length} open pull requests loaded.`)
     } catch (error) {
+      if (controller.signal.aborted) return
       const message = error instanceof Error ? error.message : 'Could not load GitHub data.'
       setLiveDataError(message)
-      if (notify) addNotification('GitHub sync failed', message, 'warning')
+      if (notify) addNotification('GitHub scan failed', message, 'warning')
     } finally {
-      setLiveDataLoading(false)
+      if (liveScanController.current === controller) {
+        liveScanController.current = null
+        setLiveDataLoading(false)
+      }
     }
   }
 
   async function refreshAzureData(notify = true) {
+    if (azureScanController.current) return
+    const controller = new AbortController()
+    azureScanController.current = controller
     setAzureDataLoading(true)
     setAzureDataError('')
     try {
-      const response = await fetch('/api/azure/data')
+      const response = await fetch('/api/azure/data', { signal: controller.signal })
       const result = await response.json() as AzureData & { error?: string }
       if (!response.ok) throw new Error(result.error || 'Could not load Azure DevOps data.')
       setAzureData(result)
-      if (notify) addNotification('Azure DevOps sync completed', `${result.totalRepositoryCount} repositories and ${result.pullRequests.length} active pull requests loaded from ${result.organization}.`)
+      if (notify) addNotification('Azure DevOps scan completed', `${result.totalRepositoryCount} repositories and ${result.pullRequests.length} active pull requests loaded from ${result.organization}.`)
     } catch (error) {
+      if (controller.signal.aborted) return
       const message = error instanceof Error ? error.message : 'Could not load Azure DevOps data.'
       setAzureDataError(message)
-      if (notify) addNotification('Azure DevOps sync failed', message, 'warning')
+      if (notify) addNotification('Azure DevOps scan failed', message, 'warning')
     } finally {
-      setAzureDataLoading(false)
+      if (azureScanController.current === controller) {
+        azureScanController.current = null
+        setAzureDataLoading(false)
+      }
     }
+  }
+
+  async function refreshSonarCloudData(notify = true) {
+    setSonarCloudLoading(true)
+    setSonarCloudError('')
+    try {
+      const response = await fetch('/api/sonarcloud/data')
+      const result = await response.json() as SonarCloudData & { error?: string }
+      if (!response.ok) throw new Error(result.error || 'Could not load SonarCloud results.')
+      setSonarCloudData(result)
+      if (notify) addNotification('SonarCloud scan results refreshed', `${result.qualityGate} quality gate · ${result.measures.bugs} bugs · ${result.measures.vulnerabilities} vulnerabilities.`)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not load SonarCloud results.'
+      setSonarCloudError(message)
+      if (notify) addNotification('SonarCloud refresh failed', message, 'warning')
+    } finally {
+      setSonarCloudLoading(false)
+    }
+  }
+
+  async function connectSonarCloud(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setSonarCloudConnecting(true)
+    setSonarCloudConnectError('')
+    const token = sonarCloudTokenInput
+    setSonarCloudTokenInput('')
+    try {
+      const response = await fetch('/api/sonarcloud/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ organization: sonarCloudOrganizationInput, projectKey: sonarCloudProjectKeyInput, token }),
+      })
+      const result = await response.json() as SonarCloudData & { error?: string }
+      if (!response.ok) throw new Error(result.error || 'Could not connect SonarCloud.')
+      setSonarCloudData(result)
+      setSonarCloudConnected(true)
+      setSonarCloudProjectKeyInput(result.projectKey)
+      setSonarCloudDialogOpen(false)
+      addNotification('SonarCloud connected', `${result.projectName} · ${result.qualityGate} quality gate.`)
+    } catch (error) {
+      setSonarCloudConnectError(error instanceof Error ? error.message : 'Could not connect SonarCloud.')
+    } finally {
+      setSonarCloudConnecting(false)
+    }
+  }
+
+  async function disconnectSonarCloud() {
+    const response = await fetch('/api/sonarcloud/disconnect', { method: 'POST' })
+    const result = await response.json() as { error?: string }
+    if (!response.ok) throw new Error(result.error || 'Could not disconnect SonarCloud.')
+    setSonarCloudConnected(false)
+    setSonarCloudData(null)
+    setSonarCloudError('')
+    setSonarCloudOrganizationInput('')
+    setSonarCloudProjectKeyInput('')
+  }
+
+  function cancelScans() {
+    liveScanController.current?.abort()
+    azureScanController.current?.abort()
+  }
+
+  async function refreshAzureResourceInventory(notify = true) {
+    setAzureResourceLoading(true)
+    setAzureResourceError('')
+    try {
+      const response = await fetch('/api/azure-resources/data')
+      const result = await response.json() as AzureResourceInventory & { error?: string }
+      if (!response.ok) throw new Error(result.error || 'Could not load Azure subscription resources.')
+      setAzureResourceInventory(result)
+      setAzureSubscriptionName(result.subscription.name)
+      setAgentConfig((current) => ({ ...current, ...azureDeploymentTarget(result) }))
+      if (notify) addNotification('Azure resources refreshed', `${result.resources.length} resources loaded from ${result.subscription.name}.`)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not load Azure subscription resources.'
+      setAzureResourceError(message)
+      if (notify) addNotification('Azure resource refresh failed', message, 'warning')
+    } finally {
+      setAzureResourceLoading(false)
+    }
+  }
+
+  async function connectAzureSubscription(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setAzureResourceConnecting(true)
+    setAzureResourceError('')
+    try {
+      const response = await fetch('/api/azure-resources/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(azureCredentials),
+      })
+      const result = await response.json() as AzureResourceInventory & { error?: string }
+      if (!response.ok) throw new Error(result.error || 'Could not connect the Azure subscription.')
+      setAzureResourceInventory(result)
+      setAzureSubscriptionName(result.subscription.name)
+      setAgentConfig((current) => ({ ...current, ...azureDeploymentTarget(result) }))
+      setAzureResourceManagerConnected(true)
+      setAzureCredentials((current) => ({ ...current, clientSecret: '' }))
+      addNotification('Azure subscription connected', `${result.resources.length} live resources loaded from ${result.subscription.name}.`)
+    } catch (error) {
+      setAzureResourceError(error instanceof Error ? error.message : 'Could not connect the Azure subscription.')
+    } finally {
+      setAzureResourceConnecting(false)
+    }
+  }
+
+  async function disconnectAzureSubscription() {
+    const response = await fetch('/api/azure-resources/disconnect', { method: 'POST' })
+    const result = await response.json() as { error?: string }
+    if (!response.ok) throw new Error(result.error || 'Could not disconnect the Azure subscription.')
+    setAzureResourceManagerConnected(false)
+    setAzureSubscriptionName('')
+    setAzureResourceInventory(null)
+    setAzureResourceError('')
+    setAgentConfig((current) => ({ ...current, azureSubscription: 'Production subscription', resourceGroup: 'rg-platform-prod', deploymentServiceType: 'App Service', serviceName: 'payments-api-prod' }))
+    addNotification('Azure subscription disconnected', 'The saved service-principal credential was removed.')
   }
 
   useEffect(() => {
     if (!githubConnected) return
     let active = true
+    const controller = new AbortController()
+    liveScanController.current = controller
     async function loadData() {
       try {
-        const response = await fetch('/api/github/data')
+        const response = await fetch('/api/github/data', { signal: controller.signal })
         const result = await response.json() as GitHubData & { error?: string }
         if (!response.ok) throw new Error(result.error || 'Could not load GitHub data.')
         if (active) setLiveData(result)
       } catch (error) {
-        if (active) setLiveDataError(error instanceof Error ? error.message : 'Could not load GitHub data.')
+        if (active && !controller.signal.aborted) setLiveDataError(error instanceof Error ? error.message : 'Could not load GitHub data.')
       } finally {
-        if (active) setLiveDataLoading(false)
+        if (active && liveScanController.current === controller) {
+          liveScanController.current = null
+          setLiveDataLoading(false)
+        }
       }
     }
     void loadData()
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+      if (liveScanController.current === controller) liveScanController.current = null
+    }
   }, [githubConnected])
 
   useEffect(() => {
     if (!azureConnected) return
     let active = true
+    const controller = new AbortController()
+    azureScanController.current = controller
     async function loadAzureData() {
       try {
-        const response = await fetch('/api/azure/data')
+        const response = await fetch('/api/azure/data', { signal: controller.signal })
         const result = await response.json() as AzureData & { error?: string }
         if (!response.ok) throw new Error(result.error || 'Could not load Azure DevOps data.')
         if (active) setAzureData(result)
       } catch (error) {
-        if (active) setAzureDataError(error instanceof Error ? error.message : 'Could not load Azure DevOps data.')
+        if (active && !controller.signal.aborted) setAzureDataError(error instanceof Error ? error.message : 'Could not load Azure DevOps data.')
       } finally {
-        if (active) setAzureDataLoading(false)
+        if (active && azureScanController.current === controller) {
+          azureScanController.current = null
+          setAzureDataLoading(false)
+        }
       }
     }
     void loadAzureData()
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+      if (azureScanController.current === controller) azureScanController.current = null
+    }
   }, [azureConnected])
 
   useEffect(() => {
-    if ((!githubConnected && !azureConnected) || !autoSync) return
+    if (!sonarCloudConnected) return
+    let active = true
+    fetch('/api/sonarcloud/data')
+      .then(async (response) => {
+        const result = await response.json() as SonarCloudData & { error?: string }
+        if (!response.ok) throw new Error(result.error || 'Could not load SonarCloud results.')
+        if (active) setSonarCloudData(result)
+      })
+      .catch((error) => {
+        if (active) setSonarCloudError(error instanceof Error ? error.message : 'Could not load SonarCloud results.')
+      })
+    return () => { active = false }
+  }, [sonarCloudConnected])
+
+  useEffect(() => {
+    if (!azureResourceManagerConnected) return
+    let active = true
+    fetch('/api/azure-resources/data')
+      .then(async (response) => {
+        const result = await response.json() as AzureResourceInventory & { error?: string }
+        if (!response.ok) throw new Error(result.error || 'Could not load Azure subscription resources.')
+        if (active) {
+          setAzureResourceInventory(result)
+          setAzureSubscriptionName(result.subscription.name)
+          setAgentConfig((current) => ({ ...current, ...azureDeploymentTarget(result) }))
+        }
+      })
+      .catch((error) => {
+        if (active) setAzureResourceError(error instanceof Error ? error.message : 'Could not load Azure subscription resources.')
+      })
+      .finally(() => { if (active) setAzureResourceLoading(false) })
+    return () => { active = false }
+  }, [azureResourceManagerConnected])
+
+  useEffect(() => {
+    if ((!githubConnected && !azureConnected && !azureResourceManagerConnected && !sonarCloudConnected) || !autoSync) return
     const timer = window.setInterval(async () => {
       if (githubConnected) void refreshLiveData(false)
       if (azureConnected) void refreshAzureData(false)
+      if (azureResourceManagerConnected) void refreshAzureResourceInventory(false)
+      if (sonarCloudConnected) void refreshSonarCloudData(false)
     }, 5 * 60 * 1000)
     return () => window.clearInterval(timer)
-  }, [autoSync, azureConnected, githubConnected])
+  }, [autoSync, azureConnected, azureResourceManagerConnected, githubConnected, sonarCloudConnected])
 
   useEffect(() => {
     if (!accountMenuOpen && !accountPanel && !notificationsOpen) return
@@ -457,20 +689,21 @@ function App() {
     ...(azureConnected ? (azureData?.pullRequests || []).map((pullRequest) => ({ id: pullRequest.id, pullNumber: pullRequest.number, title: pullRequest.title, repo: `${pullRequest.project}/${pullRequest.repo}`, author: pullRequest.author, initials: pullRequest.author.slice(0, 2).toUpperCase(), branch: pullRequest.branch, checks: 'Status not loaded', time: relativeTime(pullRequest.createdAt), state: azureReviewStates[`${pullRequest.repositoryId}:${pullRequest.id}`] || 'Needs review' as ReviewState, url: pullRequest.htmlUrl, provider: 'Azure DevOps' as const, projectId: pullRequest.projectId, repositoryId: pullRequest.repositoryId })) : []),
     ...(!hasLiveProviders ? pullRequests : []),
   ]
-  const azureDeploymentSubscriptions = azureConnected && azureOrganization ? [azureOrganization, 'Production subscription', 'Development subscription', 'Shared services'] : ['Production subscription', 'Development subscription', 'Shared services']
-  const azureDeploymentResourceGroups = [
-    'rg-platform-prod',
-    'rg-web-prod',
-    'rg-data-prod',
-    'rg-shared-services',
-    ...(azureConnected && azureData ? azureData.projects.map((project) => `rg-${project.name.toLowerCase().replace(/\s+/g, '-')}`) : []),
-  ]
-  const azureServiceNamesByType: Record<string, string[]> = {
-    'Virtual Machine': ['vm-web-prod-01', 'vm-api-prod-02', 'vm-analytics-prod-01'],
-    'App Service': ['payments-api-prod', 'portal-web-prod', 'auth-service-prod'],
-    'Container Apps': ['orders-worker-prod', 'gateway-prod', 'inventory-api-prod'],
-    AKS: ['aks-platform-prod', 'aks-payments-prod', 'aks-ops-prod'],
-  }
+  const azureDeploymentSubscriptions = azureResourceManagerConnected && azureResourceInventory
+    ? [{ id: azureResourceInventory.subscription.id, name: azureResourceInventory.subscription.name }]
+    : [{ id: 'Production subscription', name: 'Production subscription (demo)' }, { id: 'Development subscription', name: 'Development subscription (demo)' }, { id: 'Shared services', name: 'Shared services (demo)' }]
+  const azureDeploymentResourceGroups = azureResourceManagerConnected
+    ? azureResourceInventory?.resourceGroups || []
+    : ['rg-platform-prod', 'rg-web-prod', 'rg-data-prod', 'rg-shared-services']
+  const azureServiceNamesByType: Record<string, string[]> = Object.fromEntries(Object.entries(azureResourceTypeByServiceType).map(([serviceType, resourceType]) => [
+    serviceType,
+    azureResourceManagerConnected
+      ? (azureResourceInventory?.resources || []).filter((resource) => resource.type.toLowerCase() === resourceType).map((resource) => resource.name)
+      : serviceType === 'Virtual Machine' ? ['vm-web-prod-01', 'vm-api-prod-02']
+        : serviceType === 'App Service' ? ['payments-api-prod', 'portal-web-prod']
+          : serviceType === 'Container Apps' ? ['orders-worker-prod', 'gateway-prod']
+            : ['aks-platform-prod', 'aks-payments-prod'],
+  ]))
   const pendingReviews = dashboardPullRequests.filter((pullRequest) => pullRequest.state === 'Needs review').length
   const repoCount = hasLiveProviders ? dashboardRepositories.length : 12
   const findingCount = githubConnected ? liveData?.findings.length || 0 : azureConnected ? 0 : 25
@@ -557,6 +790,9 @@ function App() {
     setAzureReviewStates({})
     setLiveData(null)
     setAzureData(null)
+    setSonarCloudConnected(false)
+    setSonarCloudData(null)
+    setSonarCloudError('')
     setUser(null)
   }
 
@@ -652,6 +888,16 @@ jobs:
       - name: Build app
         run: ${buildCommand}
 
+${sonarCloudConnected ? `      - name: Analyze with SonarCloud
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: \${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >-
+            -Dsonar.organization=${sonarCloudData?.organization || sonarCloudOrganizationInput}
+            -Dsonar.projectKey=${sonarCloudData?.projectKey || sonarCloudProjectKeyInput}
+` : ''}
+
       - name: Deploy to Azure ${deploymentServiceType}
         run: |
           az account set --subscription "${azureSubscription}"
@@ -687,9 +933,24 @@ stages:
     - task: NodeTool@0
       inputs:
         versionSpec: '20.x'
+${sonarCloudConnected ? `    - task: SonarCloudPrepare@3
+      inputs:
+        SonarCloud: SonarCloud
+        organization: '${sonarCloudData?.organization || sonarCloudOrganizationInput}'
+        scannerMode: CLI
+        configMode: manual
+        cliProjectKey: '${sonarCloudData?.projectKey || sonarCloudProjectKeyInput}'
+        cliProjectName: '${sonarCloudData?.projectName || agentConfig.projectName}'
+` : ''}
     - script: |
         ${buildCommand}
       displayName: Install and build app
+${sonarCloudConnected ? `    - task: SonarCloudAnalyze@3
+      displayName: Run SonarCloud analysis
+    - task: SonarCloudPublish@3
+      inputs:
+        pollingTimeoutSec: '300'
+` : ''}
 
 - stage: Deploy
   dependsOn: Build
@@ -914,6 +1175,7 @@ stages:
 
   return (
     <div className={`app-shell ${compactRows ? 'compact-rows' : ''}`}>
+      {sonarCloudDialogOpen && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSonarCloudDialogOpen(false) }}><section className="account-dialog github-connect-dialog sonarcloud-dialog" role="dialog" aria-modal="true" aria-labelledby="sonarcloud-dialog-title"><header><div><span className="panel-kicker">CODE QUALITY</span><h2 id="sonarcloud-dialog-title">{sonarCloudConnected ? 'SonarCloud project' : 'Connect SonarCloud'}</h2></div><button className="icon-button" aria-label="Close SonarCloud dialog" onClick={() => setSonarCloudDialogOpen(false)}><X size={18} /></button></header><div className="github-connection-body">{sonarCloudConnected && sonarCloudData ? <><div className="sonar-quality-gate"><span className={`sonar-gate-indicator ${sonarCloudData.qualityGate.toLowerCase()}`} /><div><strong>{sonarCloudData.qualityGate === 'OK' ? 'Quality gate passed' : 'Quality gate failed'}</strong><small>{sonarCloudData.projectName} · {sonarCloudData.projectKey}</small></div><a className="link-button" href={sonarCloudData.projectUrl} target="_blank" rel="noreferrer">Open report</a></div><div className="sonar-metric-grid"><div><strong>{sonarCloudData.measures.bugs}</strong><span>Bugs</span></div><div><strong>{sonarCloudData.measures.vulnerabilities}</strong><span>Vulnerabilities</span></div><div><strong>{sonarCloudData.measures.codeSmells}</strong><span>Code smells</span></div><div><strong>{sonarCloudData.measures.coverage == null ? '—' : `${sonarCloudData.measures.coverage}%`}</strong><span>Coverage</span></div><div><strong>{sonarCloudData.measures.duplicatedLinesDensity == null ? '—' : `${sonarCloudData.measures.duplicatedLinesDensity}%`}</strong><span>Duplications</span></div><div><strong>{sonarCloudData.measures.linesOfCode.toLocaleString()}</strong><span>Lines of code</span></div></div><div className="sonar-dialog-actions"><span>Latest analysis {sonarCloudData.analyzedAt ? relativeTime(sonarCloudData.analyzedAt) : 'date unavailable'}</span><button className="outline-button small-outline" onClick={() => void refreshSonarCloudData()} disabled={sonarCloudLoading}>{sonarCloudLoading ? 'Refreshing…' : 'Refresh results'}</button><button className="link-button" onClick={() => void disconnectSonarCloud().then(() => setSonarCloudDialogOpen(false)).catch((error) => setSonarCloudError(error instanceof Error ? error.message : 'Could not disconnect SonarCloud.'))}>Disconnect</button></div></> : <form className="dashboard-pat-form" onSubmit={(event) => void connectSonarCloud(event)}><p>Connect a SonarCloud project to publish its latest quality gate and code metrics here.</p><label htmlFor="sonarcloud-organization">Organization key</label><input id="sonarcloud-organization" required value={sonarCloudOrganizationInput} onChange={(event) => setSonarCloudOrganizationInput(event.target.value)} placeholder="your-organization" autoComplete="off"/><label htmlFor="sonarcloud-project">Project key</label><input id="sonarcloud-project" required value={sonarCloudProjectKeyInput} onChange={(event) => setSonarCloudProjectKeyInput(event.target.value)} placeholder="organization_project" autoComplete="off"/><label htmlFor="sonarcloud-token">SonarCloud user token</label><input id="sonarcloud-token" required type="password" value={sonarCloudTokenInput} onChange={(event) => setSonarCloudTokenInput(event.target.value)} autoComplete="new-password"/><small>The token is sent to the backend and stored encrypted; it is never saved in browser storage.</small>{sonarCloudConnectError && <span className="pat-error" role="alert">{sonarCloudConnectError}</span>}<button className="submit-button" type="submit" disabled={sonarCloudConnecting}>{sonarCloudConnecting ? 'Connecting…' : 'Connect and load results'}</button></form>}{sonarCloudError && <div className="pat-error" role="alert">{sonarCloudError}</div>}</div><footer><button className="outline-button" onClick={() => setSonarCloudDialogOpen(false)}>Done</button></footer></section></div>}
       <aside className={`sidebar ${mobileNavOpen ? 'sidebar-open' : ''}`}>
         <div className="sidebar-brand"><span className="brand-mark"><ShieldCheck size={18} /></span><span className="brand-name">DevSecOps Copilot</span><button className="sidebar-close" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)}><X size={18} /></button></div>
         <div className="workspace-switch"><div className="workspace-icon">A</div><div><span className="workspace-label">WORKSPACE</span><strong>Acme Engineering</strong></div><ChevronDown size={15} /></div>
@@ -922,6 +1184,7 @@ stages:
         <div className="nav-caption integrations-caption">CONNECTED SOURCES</div>
         <button className="source-link source-link-action" aria-label={githubConnected ? 'Manage GitHub connection' : 'Connect GitHub'} onClick={() => { setDashboardGithubToken(''); setDashboardGithubError(''); setGithubDialogOpen(true) }}><span className="source-icon github-source"><GitBranch size={15} /></span><span>GitHub</span><span className={`connection-dot ${githubConnected ? '' : 'disconnected-dot'}`} /></button>
         <button className="source-link source-link-action" aria-label={azureConnected ? 'Manage Azure DevOps connection' : 'Connect Azure DevOps'} onClick={() => { setDashboardAzureOrganization(azureOrganization); setDashboardAzureToken(''); setDashboardAzureError(''); setAzureDialogOpen(true) }}><span className="source-icon azure-source"><Cloud size={15} /></span><span>Azure DevOps</span><span className={`connection-dot ${azureConnected ? '' : 'disconnected-dot'}`} /></button>
+        <button className="source-link source-link-action" aria-label={sonarCloudConnected ? 'Manage SonarCloud connection' : 'Connect SonarCloud'} onClick={() => { setSonarCloudConnectError(''); setSonarCloudDialogOpen(true) }}><span className="source-icon sonarcloud-source"><Activity size={15} /></span><span>SonarCloud</span><span className={`connection-dot ${sonarCloudConnected ? '' : 'disconnected-dot'}`} /></button>
         <div className="nav-caption integrations-caption">AI ASSISTANCE</div>
         <button className="source-link source-link-action" aria-label="Open AI Deployment Agent" onClick={() => { setAccountMenuOpen(false); setAccountPanel('AI Agent') }}><span className="source-icon azure-source"><Activity size={15} /></span><span>AI Deployment Agent</span><ChevronRight size={14} /></button>
         <div className="sidebar-bottom"><button className="help-link"><CircleHelp size={16} /> Help center <ArrowUpRight size={13} /></button><div className="profile"><button className="profile-trigger" aria-label="Open account menu" aria-expanded={accountMenuOpen} onClick={() => { setNotificationsOpen(false); setAccountMenuOpen((open) => !open) }}><div className="profile-avatar">{user.slice(0, 1).toUpperCase()}</div><div className="profile-info"><strong>{user}</strong><span>{githubConnected && azureConnected ? 'GitHub + Azure account' : githubConnected ? 'GitHub account' : azureConnected ? 'Azure DevOps account' : 'DevSecOps Copilot account'}</span></div><ChevronRight size={14} /></button><button className="icon-button logout-button" title="Sign out" aria-label="Sign out" onClick={signOut}><LogOut size={16} /></button></div></div>
@@ -930,9 +1193,9 @@ stages:
       <main className="main-area">
         <header className="topbar"><div className="topbar-left"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMobileNavOpen(true)}><Menu size={19} /></button><span className="breadcrumb">Workspace</span><span className="breadcrumb-slash">/</span><strong>{section}</strong></div><div className="topbar-right"><div className="sync-status"><span className="connection-dot" /> {githubConnected && azureConnected ? 'GitHub + Azure connected' : githubConnected ? liveDataLoading ? 'Syncing GitHub' : 'GitHub connected' : azureConnected ? azureDataLoading ? 'Syncing Azure DevOps' : 'Azure DevOps connected' : 'Demo workspace'} <span className="sync-time">{liveData ? relativeTime(liveData.syncedAt) : azureData ? relativeTime(azureData.syncedAt) : ''}</span></div><button className="icon-button notification-button" aria-label="Notifications" aria-expanded={notificationsOpen} onClick={toggleNotifications}><Bell size={17} />{unreadNotificationCount > 0 && <span className="notification-badge">{unreadNotificationCount > 9 ? '9+' : unreadNotificationCount}</span>}</button><button className="top-avatar-button" aria-label="Open account menu" aria-haspopup="menu" aria-expanded={accountMenuOpen} onClick={() => { setNotificationsOpen(false); setAccountMenuOpen((open) => !open) }}>{user.slice(0, 1).toUpperCase()}</button></div></header>
         {notificationsOpen && <><button className="account-menu-dismiss" aria-label="Close notifications" onClick={() => setNotificationsOpen(false)} /><section className="notifications-popover" role="region" aria-label="Notifications"><header><div><strong>Notifications</strong><small>{unreadNotificationCount ? `${unreadNotificationCount} unread` : 'All caught up'}</small></div>{notifications.length > 0 && <button className="link-button" onClick={clearNotifications}>Clear all</button>}</header>{notifications.length ? <div className="notifications-list">{notifications.map((notification) => <article className={`notification-item ${notification.level} ${notification.read ? 'read' : ''}`} key={notification.id}><span className="notification-status"><i /></span><div><strong>{notification.title}</strong><p>{notification.detail}</p><time dateTime={notification.createdAt}>{relativeTime(notification.createdAt)}</time></div><button className="notification-dismiss" aria-label={`Dismiss ${notification.title}`} onClick={() => dismissNotification(notification.id)}><X size={14} /></button></article>)}</div> : <div className="notifications-empty"><Bell size={20} /><span>No notifications yet</span><small>Sync a connected source to see updates here.</small></div>}</section></>}
-        {accountMenuOpen && <><button className="account-menu-dismiss" aria-label="Close account menu" onClick={() => setAccountMenuOpen(false)} /><div className="account-menu" role="menu"><div className="account-menu-user"><span className="profile-avatar">{user.slice(0, 1).toUpperCase()}</span><span><strong>{user}</strong><small>{githubConnected && azureConnected ? 'GitHub + Azure connected' : githubConnected ? 'GitHub connected' : azureConnected ? 'Azure DevOps connected' : 'DevSecOps Copilot account'}</small></span></div><div className="account-menu-divider" /><button role="menuitem" onClick={() => { setAccountMenuOpen(false); setAccountPanel('Profile') }}><UserRound size={16} /> Profile <ChevronRight size={14} /></button><button role="menuitem" onClick={() => { setAccountMenuOpen(false); setAccountPanel('Settings') }}><Settings size={16} /> Settings <ChevronRight size={14} /></button><button role="menuitem" onClick={() => { setAccountMenuOpen(false); setAccountPanel('IAM') }}><KeyRound size={16} /> Identity &amp; Access Management <ChevronRight size={14} /></button><button role="menuitem" onClick={() => { setAccountMenuOpen(false); setAccountPanel('AI Agent') }}><Activity size={16} /> AI Deployment Agent <ChevronRight size={14} /></button><div className="account-menu-divider" /><button className="account-menu-signout" role="menuitem" onClick={signOut}><LogOut size={16} /> Sign out</button></div></>}
+        {accountMenuOpen && <><button className="account-menu-dismiss" aria-label="Close account menu" onClick={() => setAccountMenuOpen(false)} /><div className="account-menu" role="menu"><div className="account-menu-user"><span className="profile-avatar">{user.slice(0, 1).toUpperCase()}</span><span><strong>{user}</strong><small>{githubConnected && azureConnected ? 'GitHub + Azure connected' : githubConnected ? 'GitHub-connected account' : azureConnected ? `Azure DevOps · ${azureOrganization}` : 'DevSecOps Copilot account'}</small></span></div><div className="account-menu-divider" /><button role="menuitem" onClick={() => { setAccountMenuOpen(false); setAccountPanel('Profile') }}><UserRound size={16} /> Profile <ChevronRight size={14} /></button><button role="menuitem" onClick={() => { setAccountMenuOpen(false); setAccountPanel('Settings') }}><Settings size={16} /> Settings <ChevronRight size={14} /></button><button role="menuitem" onClick={() => { setAccountMenuOpen(false); setAccountPanel('IAM') }}><KeyRound size={16} /> Identity &amp; Access Management <ChevronRight size={14} /></button><div className="account-menu-divider" /><button className="account-menu-signout" role="menuitem" onClick={signOut}><LogOut size={16} /> Sign out</button></div></>}
         <div className="page-content">
-          <div className="page-heading"><div><div className="page-kicker"><span>{formatLocalDate(clockNow).toUpperCase()}</span><span className="kicker-divider" /><span>{formatLocalTime(clockNow)}</span><span className="kicker-divider" /><span>{hasLiveProviders ? githubConnected && azureConnected ? 'LIVE GITHUB + AZURE DATA' : githubConnected ? 'LIVE GITHUB DATA' : 'LIVE AZURE DEVOPS DATA' : 'SECURITY OVERVIEW'}</span></div><h1>{section === 'Overview' ? `${getTimeOfDayGreeting(clockNow)}, ${user.split(' ')[0]}.` : section}</h1><p>{section === 'Overview' ? 'Here’s your engineering security posture at a glance.' : section === 'Repositories' ? 'Monitor code health and security across connected sources.' : section === 'Findings' ? 'Prioritized issues detected across your repositories.' : 'Review and decide on changes waiting for your team.'}</p></div><button className="outline-button" onClick={() => { if (githubConnected) void refreshLiveData(); if (azureConnected) void refreshAzureData(); if (!hasLiveProviders) setNotice('A fresh demo scan has been queued.') }} disabled={liveDataLoading || azureDataLoading}><Activity size={15} /> {hasLiveProviders ? liveDataLoading || azureDataLoading ? 'Syncing…' : 'Sync sources' : 'Run scan'}</button></div>
+          <div className="page-heading"><div><div className="page-kicker"><span>{formatLocalDate(clockNow).toUpperCase()}</span><span className="kicker-divider" /><span>{formatLocalTime(clockNow)}</span><span className="kicker-divider" /><span>{hasLiveProviders ? githubConnected && azureConnected ? 'LIVE GITHUB + AZURE DATA' : githubConnected ? 'LIVE GITHUB DATA' : 'LIVE AZURE DEVOPS DATA' : 'SECURITY OVERVIEW'}</span></div><h1>{section === 'Overview' ? `${getTimeOfDayGreeting(clockNow)}, ${user.split(' ')[0]}.` : section}</h1><p>{section === 'Overview' ? 'Here’s your engineering security posture at a glance.' : section === 'Repositories' ? 'Monitor code health and security across connected sources.' : section === 'Findings' ? 'Prioritized issues detected across your repositories.' : 'Review and decide on changes waiting for your team.'}</p></div><button className={`outline-button ${liveDataLoading || azureDataLoading ? 'scan-cancel-button' : ''}`} onClick={() => { if (liveDataLoading || azureDataLoading) { cancelScans(); return } if (githubConnected) void refreshLiveData(); if (azureConnected) void refreshAzureData(); if (!hasLiveProviders) setNotice('A fresh demo scan has been queued.') }}><Activity size={15} /> {liveDataLoading || azureDataLoading ? 'Cancel scan' : 'Scan now'}</button></div>
           {liveDataError && <div className="data-warning" role="alert"><AlertTriangle size={15} />{liveDataError}<button onClick={() => void refreshLiveData()}>Retry</button></div>}
           {azureDataError && <div className="data-warning" role="alert"><AlertTriangle size={15} />{azureDataError}<button onClick={() => void refreshAzureData()}>Retry</button></div>}
           {liveData?.unavailable.length ? <div className="data-warning"><LockKeyhole size={15} />GitHub did not return these features (permission or feature may be unavailable): {liveData.unavailable.join(', ')}. Check the PAT's repository access and feature permissions.</div> : null}
@@ -946,6 +1209,11 @@ stages:
               <article className="metric-card"><div className="metric-top"><span>REPOSITORIES</span><span className="metric-icon repo-icon"><Code2 size={17} /></span></div><div className="metric-value">{repoCount}</div><div className="metric-foot neutral">{hasLiveProviders ? <>{githubConnected && <span className="provider-mini"><GitBranch size={13} /> {liveData?.totalRepositoryCount || 0}</span>}{azureConnected && <span className="provider-mini"><Cloud size={14} /> {azureData?.totalRepositoryCount || 0}</span>}<span>live repositories</span></> : <><span className="provider-mini"><GitBranch size={13} /> 7</span><span className="provider-mini"><Cloud size={14} /> 5</span><span>demo repositories</span></>}</div></article>
               <article className="metric-card"><div className="metric-top"><span>PENDING REVIEWS</span><span className="metric-icon review-icon"><GitPullRequest size={17} /></span></div><div className="metric-value">{pendingReviews.toString().padStart(2, '0')}</div><div className="metric-foot review-foot"><Clock3 size={14} /> Oldest waiting <strong>1h 24m</strong></div></article>
             </section>
+            <section className="panel sonar-summary-panel" aria-label="SonarCloud code quality">
+              <div className="panel-heading"><div><div className="panel-kicker">CODE QUALITY</div><h2>{sonarCloudData?.projectName || 'SonarCloud analysis'}</h2></div><div className="sonar-summary-actions">{sonarCloudConnected && <button className="outline-button small-outline" onClick={() => void refreshSonarCloudData()} disabled={sonarCloudLoading}>{sonarCloudLoading ? 'Refreshing…' : 'Refresh results'}</button>}<button className="link-button" onClick={() => setSonarCloudDialogOpen(true)}>{sonarCloudConnected ? 'Project settings' : 'Connect SonarCloud'} <ArrowRight size={14} /></button></div></div>
+              {sonarCloudError && <div className="data-warning" role="alert"><AlertTriangle size={15} />{sonarCloudError}</div>}
+              {sonarCloudData ? <><div className="sonar-overview-gate"><span className={`sonar-gate-indicator ${sonarCloudData.qualityGate.toLowerCase()}`} /><strong>{sonarCloudData.qualityGate === 'OK' ? 'Quality gate passed' : 'Quality gate failed'}</strong><a href={sonarCloudData.projectUrl} target="_blank" rel="noreferrer">View SonarCloud report <ArrowUpRight size={13} /></a><small>Analysis {sonarCloudData.analyzedAt ? relativeTime(sonarCloudData.analyzedAt) : `synced ${relativeTime(sonarCloudData.syncedAt)}`}</small></div><div className="sonar-overview-metrics"><div><strong>{sonarCloudData.measures.bugs}</strong><span>Bugs</span></div><div><strong>{sonarCloudData.measures.vulnerabilities}</strong><span>Vulnerabilities</span></div><div><strong>{sonarCloudData.measures.codeSmells}</strong><span>Code smells</span></div><div><strong>{sonarCloudData.measures.coverage == null ? '—' : `${sonarCloudData.measures.coverage}%`}</strong><span>Coverage</span></div><div><strong>{sonarCloudData.measures.duplicatedLinesDensity == null ? '—' : `${sonarCloudData.measures.duplicatedLinesDensity}%`}</strong><span>Duplications</span></div></div></> : <div className="sonar-overview-empty">{sonarCloudConnected ? 'Loading the latest SonarCloud analysis…' : 'Connect a SonarCloud project to publish its quality gate and code metrics here.'}</div>}
+            </section>
             <section className="content-grid">
               <div className="panel findings-panel"><div className="panel-heading"><div><div className="panel-kicker">NEEDS ATTENTION</div><h2>Priority findings</h2></div><button className="link-button" onClick={() => setSection('Findings')}>View all <ArrowRight size={14} /></button></div><div className="finding-list">{dashboardFindings.slice(0, 3).map((finding) => <div className="finding-row" key={`${finding.repo}-${finding.title}`}><span className={`severity-mark ${finding.severity.toLowerCase()}`}><AlertTriangle size={15} /></span><div className="finding-copy"><strong>{finding.title}</strong><span>{finding.repo}<b>·</b>{finding.file}</span></div><span className={`severity-pill ${finding.severity.toLowerCase()}`}>{finding.severity}</span></div>)}</div><button className="panel-footer-link" onClick={() => setSection('Findings')}>Explore all findings <ArrowRight size={14} /></button></div>
               <div className={`panel posture-panel ${hasLiveProviders ? 'live-posture-panel' : ''}`}><div className="panel-heading"><div><div className="panel-kicker">LAST 7 DAYS</div><h2>Posture trend</h2></div><button className="icon-button more-button" title="More posture options" aria-label="More posture options"><SlidersHorizontal size={16} /></button></div><div className="chart-summary"><strong>94<span>/100</span></strong><span className="chart-change"><ArrowUpRight size={14} /> 6.2%</span><span className="chart-period">vs. previous week</span></div><div className="chart" aria-label="Security score increased over the last seven days"><div className="chart-y-labels"><span>100</span><span>75</span><span>50</span><span>25</span></div><div className="chart-plot"><div className="chart-gridlines"><i /><i /><i /><i /></div><svg viewBox="0 0 540 150" preserveAspectRatio="none" role="img" aria-label="Rising trend line"><defs><linearGradient id="chartFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#4f9a79" stopOpacity=".19" /><stop offset="100%" stopColor="#4f9a79" stopOpacity="0" /></linearGradient></defs><path className="chart-area" d="M0 115 C36 104 48 110 75 94 S126 102 154 84 S197 79 230 86 S275 68 307 69 S351 57 385 65 S425 42 462 48 S510 25 540 17 L540 150 L0 150 Z" /><path className="chart-line" d="M0 115 C36 104 48 110 75 94 S126 102 154 84 S197 79 230 86 S275 68 307 69 S351 57 385 65 S425 42 462 48 S510 25 540 17" /><circle cx="540" cy="17" r="4" /></svg><div className="chart-x-labels">{chartDates.map((date, index) => <span key={`${date}-${index}`}>{index === chartDates.length - 1 ? 'Today' : date}</span>)}</div></div></div><div className="chart-legend"><span><i /> Security score</span><span><i /> Baseline</span></div></div>
@@ -956,12 +1224,12 @@ stages:
           </>}
           {section === 'Repositories' && <section className="panel full-panel"><div className="table-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search repositories" placeholder="Search repositories" value={query} onChange={(event) => setQuery(event.target.value)} /></div><span className="result-count">{filteredRepositories.length} repositories</span></div>{hasLiveProviders && (githubConnected && liveDataLoading || azureConnected && azureDataLoading) && !liveData && !azureData ? <div className="empty-state">Loading repositories from connected providers…</div> : filteredRepositories.length ? <RepositoryTable rows={filteredRepositories} /> : <div className="empty-state">No repositories returned for the connected sources.</div>}</section>}
           {section === 'Findings' && <section className="panel full-panel"><div className="table-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search findings" placeholder="Search findings or repositories" value={query} onChange={(event) => setQuery(event.target.value)} /></div><select aria-label="Filter by severity" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option>All severity</option><option>Critical</option><option>High</option><option>Medium</option><option>Low</option></select><span className="result-count">{filteredFindings.length} findings</span></div><div className="data-table finding-table"><div className="table-head finding-table-row"><span>FINDING</span><span>SEVERITY</span><span>TYPE</span><span>REPOSITORY</span><span>DETECTED</span></div>{filteredFindings.map((finding) => <div className="table-row finding-table-row" key={`${finding.repo}-${finding.title}`}><span className="table-main"><span className={`severity-mark ${finding.severity.toLowerCase()}`}><AlertTriangle size={14} /></span><span><strong>{finding.title}</strong><small>{finding.file}</small></span></span><span><span className={`severity-pill ${finding.severity.toLowerCase()}`}>{finding.severity}</span></span><span className="muted-cell">{finding.type}</span><span className="repo-cell"><Code2 size={14} />{finding.repo}</span><span className="muted-cell">{finding.age}</span></div>)}</div>{hasLiveProviders && !githubConnected && <div className="empty-state">Azure DevOps repositories are live. Azure security alert ingestion is not configured.</div>}{githubConnected && liveData && filteredFindings.length === 0 && <div className="empty-state">No open GitHub security alerts were returned for this filter.</div>}</section>}
-          {section === 'Pull requests' && <section className="panel full-panel"><div className="table-toolbar"><div className="review-summary"><span className="review-dot" /> {pendingReviews} need review <span>·</span> {dashboardPullRequests.length - pendingReviews} decided</div><button className="outline-button small-outline" onClick={() => { if (githubConnected) void refreshLiveData(); if (azureConnected) void refreshAzureData(); if (!hasLiveProviders) setNotice('Pull request list refreshed.') }} disabled={liveDataLoading || azureDataLoading}><Activity size={14} /> {liveDataLoading || azureDataLoading ? 'Syncing…' : 'Refresh'}</button></div><PullRequestTable pullRequests={dashboardPullRequests} onDecision={decidePullRequest} showDescription /></section>}
+          {section === 'Pull requests' && <section className="panel full-panel"><div className="table-toolbar"><div className="review-summary"><span className="review-dot" /> {pendingReviews} need review <span>·</span> {dashboardPullRequests.length - pendingReviews} decided</div><button className={`outline-button small-outline ${liveDataLoading || azureDataLoading ? 'scan-cancel-button' : ''}`} onClick={() => { if (liveDataLoading || azureDataLoading) { cancelScans(); return } if (githubConnected) void refreshLiveData(); if (azureConnected) void refreshAzureData(); if (!hasLiveProviders) setNotice('Pull request list refreshed.') }}><Activity size={14} /> {liveDataLoading || azureDataLoading ? 'Cancel scan' : 'Scan now'}</button></div><PullRequestTable pullRequests={dashboardPullRequests} onDecision={decidePullRequest} showDescription /></section>}
           <footer className="page-footer"><span><span className={`connection-dot ${hasLiveProviders ? '' : 'disconnected-dot'}`} /> {githubConnected && azureConnected ? `GitHub + Azure live data · GitHub ${relativeTime(liveData?.syncedAt)} · Azure ${relativeTime(azureData?.syncedAt)}` : githubConnected ? `GitHub live data · Last synced ${relativeTime(liveData?.syncedAt)}` : azureConnected ? `Azure DevOps live data · Last synced ${relativeTime(azureData?.syncedAt)}` : `Demo data · Local time ${formatLocalTime(clockNow)}`}</span><span>DevSecOps Copilot <b>v0.1.0</b></span></footer>
         </div>
       </main>
-      {githubDialogOpen && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setGithubDialogOpen(false) }}><section className="account-dialog github-connect-dialog" role="dialog" aria-modal="true" aria-labelledby="github-dialog-title"><header><div><span className="panel-kicker">CONNECTED SOURCES</span><h2 id="github-dialog-title">{githubConnected ? 'GitHub connection' : 'Connect GitHub'}</h2></div><button className="icon-button" aria-label="Close GitHub connection dialog" onClick={() => setGithubDialogOpen(false)}><X size={18} /></button></header><div className="github-connection-body">{githubConnected && <div className="github-connected-status"><span className="connection-dot" /><span><strong>Connected as {user}</strong><small>{liveDataLoading ? 'Fetching repositories and pull requests…' : liveData ? `${liveData.totalRepositoryCount} repositories · ${liveData.pullRequests.length} open pull requests` : 'Connection is active'}</small></span><button className="link-button" onClick={() => void refreshLiveData()} disabled={liveDataLoading}>{liveDataLoading ? 'Syncing…' : 'Sync now'}</button></div>}<p>Enter a GitHub personal access token to verify your account and load repositories and pull requests into this dashboard.</p><form className="dashboard-pat-form" onSubmit={connectDashboardGitHub}><label htmlFor="dashboard-github-pat">Personal access token</label><input id="dashboard-github-pat" type="password" autoComplete="off" spellCheck={false} required value={dashboardGithubToken} onChange={(event) => setDashboardGithubToken(event.target.value)} placeholder="github_pat_…" /><small>Token is sent to the backend for verification and is not saved in browser storage.</small><small>Repository metadata and pull request read access are needed. Security alert permissions are optional; pull request write access is needed to submit reviews.</small>{dashboardGithubError && <span className="pat-error" role="alert">{dashboardGithubError}</span>}<button className="submit-button" type="submit" disabled={dashboardGithubConnecting}>{dashboardGithubConnecting ? 'Verifying and loading…' : githubConnected ? 'Reconnect GitHub' : 'Verify and connect'} <ArrowRight size={16} /></button></form></div><footer><button className="outline-button" onClick={() => setGithubDialogOpen(false)}>Done</button></footer></section></div>}
-      {azureDialogOpen && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setAzureDialogOpen(false) }}><section className="account-dialog github-connect-dialog" role="dialog" aria-modal="true" aria-labelledby="azure-dialog-title"><header><div><span className="panel-kicker">CONNECTED SOURCES</span><h2 id="azure-dialog-title">{azureConnected ? 'Azure DevOps connection' : 'Connect Azure DevOps'}</h2></div><button className="icon-button" aria-label="Close Azure DevOps connection dialog" onClick={() => setAzureDialogOpen(false)}><X size={18} /></button></header><div className="github-connection-body">{azureConnected && <div className="github-connected-status"><span className="connection-dot" /><span><strong>Connected to {azureOrganization}</strong><small>{azureDataLoading ? 'Fetching projects, repositories, and pull requests…' : azureData ? `${azureData.projects.length} projects · ${azureData.totalRepositoryCount} repositories · ${azureData.pullRequests.length} open pull requests` : 'Connection is active'}</small></span><button className="link-button" onClick={() => void refreshAzureData()} disabled={azureDataLoading}>{azureDataLoading ? 'Syncing…' : 'Sync now'}</button></div>}<p>Enter your Azure DevOps organization and a personal access token. The token is verified by the backend and is never saved in browser storage.</p><form className="dashboard-pat-form" onSubmit={connectDashboardAzure}><label htmlFor="azure-organization">Organization</label><input id="azure-organization" type="text" autoComplete="organization" required value={dashboardAzureOrganization} onChange={(event) => setDashboardAzureOrganization(event.target.value)} placeholder="your-organization" /><label htmlFor="azure-pat">Personal access token</label><input id="azure-pat" type="password" autoComplete="off" spellCheck={false} required value={dashboardAzureToken} onChange={(event) => setDashboardAzureToken(event.target.value)} placeholder="Paste Azure DevOps PAT" /><small>Grant Code: Read to list projects, repositories, and pull requests. Code: Read & write enables pull-request review votes.</small>{dashboardAzureError && <span className="pat-error" role="alert">{dashboardAzureError}</span>}<button className="submit-button" type="submit" disabled={dashboardAzureConnecting}>{dashboardAzureConnecting ? 'Verifying and loading…' : azureConnected ? 'Reconnect Azure DevOps' : 'Verify and connect'} <ArrowRight size={16} /></button></form>{azureConnected && <button className="azure-disconnect-button" onClick={() => void disconnectAzure()}>Disconnect Azure DevOps</button>}</div><footer><button className="outline-button" onClick={() => setAzureDialogOpen(false)}>Done</button></footer></section></div>}
+      {githubDialogOpen && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setGithubDialogOpen(false) }}><section className="account-dialog github-connect-dialog" role="dialog" aria-modal="true" aria-labelledby="github-dialog-title"><header><div><span className="panel-kicker">CONNECTED SOURCES</span><h2 id="github-dialog-title">{githubConnected ? 'GitHub connection' : 'Connect GitHub'}</h2></div><button className="icon-button" aria-label="Close GitHub connection dialog" onClick={() => setGithubDialogOpen(false)}><X size={18} /></button></header><div className="github-connection-body">{githubConnected && <div className="github-connected-status"><span className="connection-dot" /><span><strong>Connected as {user}</strong><small>{liveDataLoading ? 'Fetching repositories and pull requests…' : liveData ? `${liveData.totalRepositoryCount} repositories · ${liveData.pullRequests.length} open pull requests` : 'Connection is active'}</small></span><button className="link-button" onClick={() => liveDataLoading ? cancelScans() : void refreshLiveData()}>{liveDataLoading ? 'Cancel scan' : 'Scan now'}</button></div>}<p>Enter a GitHub personal access token to verify your account and load repositories and pull requests into this dashboard.</p><form className="dashboard-pat-form" onSubmit={connectDashboardGitHub}><label htmlFor="dashboard-github-pat">Personal access token</label><input id="dashboard-github-pat" type="password" autoComplete="off" spellCheck={false} required value={dashboardGithubToken} onChange={(event) => setDashboardGithubToken(event.target.value)} placeholder="github_pat_…" /><small>Token is sent to the backend for verification and is not saved in browser storage.</small><small>Repository metadata and pull request read access are needed. Security alert permissions are optional; pull request write access is needed to submit reviews.</small>{dashboardGithubError && <span className="pat-error" role="alert">{dashboardGithubError}</span>}<button className="submit-button" type="submit" disabled={dashboardGithubConnecting}>{dashboardGithubConnecting ? 'Verifying and loading…' : githubConnected ? 'Reconnect GitHub' : 'Verify and connect'} <ArrowRight size={16} /></button></form></div><footer><button className="outline-button" onClick={() => setGithubDialogOpen(false)}>Done</button></footer></section></div>}
+      {azureDialogOpen && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setAzureDialogOpen(false) }}><section className="account-dialog github-connect-dialog" role="dialog" aria-modal="true" aria-labelledby="azure-dialog-title"><header><div><span className="panel-kicker">CONNECTED SOURCES</span><h2 id="azure-dialog-title">{azureConnected ? 'Azure DevOps connection' : 'Connect Azure DevOps'}</h2></div><button className="icon-button" aria-label="Close Azure DevOps connection dialog" onClick={() => setAzureDialogOpen(false)}><X size={18} /></button></header><div className="github-connection-body">{azureConnected && <div className="github-connected-status"><span className="connection-dot" /><span><strong>Connected to {azureOrganization}</strong><small>{azureDataLoading ? 'Fetching projects, repositories, and pull requests…' : azureData ? `${azureData.projects.length} projects · ${azureData.totalRepositoryCount} repositories · ${azureData.pullRequests.length} open pull requests` : 'Connection is active'}</small></span><button className="link-button" onClick={() => azureDataLoading ? cancelScans() : void refreshAzureData()}>{azureDataLoading ? 'Cancel scan' : 'Scan now'}</button></div>}<p>Enter your Azure DevOps organization and a personal access token. The token is verified by the backend and is never saved in browser storage.</p><form className="dashboard-pat-form" onSubmit={connectDashboardAzure}><label htmlFor="azure-organization">Organization</label><input id="azure-organization" type="text" autoComplete="organization" required value={dashboardAzureOrganization} onChange={(event) => setDashboardAzureOrganization(event.target.value)} placeholder="your-organization" /><label htmlFor="azure-pat">Personal access token</label><input id="azure-pat" type="password" autoComplete="off" spellCheck={false} required value={dashboardAzureToken} onChange={(event) => setDashboardAzureToken(event.target.value)} placeholder="Paste Azure DevOps PAT" /><small>Grant Code: Read to list projects, repositories, and pull requests. Code: Read & write enables pull-request review votes.</small>{dashboardAzureError && <span className="pat-error" role="alert">{dashboardAzureError}</span>}<button className="submit-button" type="submit" disabled={dashboardAzureConnecting}>{dashboardAzureConnecting ? 'Verifying and loading…' : azureConnected ? 'Reconnect Azure DevOps' : 'Verify and connect'} <ArrowRight size={16} /></button></form>{azureConnected && <button className="azure-disconnect-button" onClick={() => void disconnectAzure()}>Disconnect Azure DevOps</button>}</div><footer><button className="outline-button" onClick={() => setAzureDialogOpen(false)}>Done</button></footer></section></div>}
       {accountPanel && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setAccountPanel(null) }}><section className="account-dialog" role="dialog" aria-modal="true" aria-labelledby="account-dialog-title"><header><div><span className="panel-kicker">ACCOUNT</span><h2 id="account-dialog-title">{accountPanel}</h2></div><button className="icon-button" aria-label="Close account dialog" onClick={() => setAccountPanel(null)}><X size={18} /></button></header>{accountPanel === 'Profile' ? <div className="profile-details"><div className="profile-hero"><span className="profile-avatar large-avatar">{user.slice(0, 1).toUpperCase()}</span><div><strong>{user}</strong><small>{githubConnected && azureConnected ? 'GitHub and Azure DevOps connected' : githubConnected ? 'GitHub-connected account' : azureConnected ? `Azure DevOps · ${azureOrganization}` : 'DevSecOps Copilot account'}</small></div></div><dl><div><dt>Display name</dt><dd>{user}</dd></div><div><dt>Account type</dt><dd>{githubConnected && azureConnected ? 'GitHub + Azure PATs' : githubConnected ? 'GitHub personal access token' : azureConnected ? 'Azure DevOps personal access token' : 'Username and password'}</dd></div><div><dt>Workspace</dt><dd>Acme Engineering</dd></div><div><dt>Role</dt><dd>Security lead</dd></div><div><dt>Session</dt><dd>Active</dd></div></dl></div> : accountPanel === 'IAM' ? <div className="iam-panel"><div className="iam-toolbar"><strong>Identity &amp; Access Management</strong><button className="link-button" onClick={() => void loadIamUsers()}>{iamLoading ? 'Loading…' : 'Refresh'}</button></div>{iamError && <div className="data-warning" role="alert"><AlertTriangle size={15} />{iamError}</div>}<div className="iam-list">{iamUsers.map((entry) => {
   const draft = iamDrafts[entry.id] ?? { username: entry.username, role: entry.role }
   const isEditing = entry.id in iamDrafts
@@ -1003,11 +1271,47 @@ stages:
       </div>
     </div>
   )
-})}</div>{!iamLoading && iamUsers.length === 0 && <div className="empty-state">No users found.</div>}</div> : accountPanel === 'AI Agent' ? <div className="agent-panel"><div className="agent-header"><div><span className="panel-kicker">AI AGENT</span><strong>Deployment workflow generator</strong></div></div><div className="agent-form"><label><span>Pipeline type</span><div className="agent-selector"><button type="button" className={agentProvider === 'GitHub Actions' ? 'active' : ''} onClick={() => setAgentProvider('GitHub Actions')}>GitHub Actions</button><button type="button" className={agentProvider === 'Azure DevOps' ? 'active' : ''} onClick={() => setAgentProvider('Azure DevOps')}>Azure DevOps</button></div></label><label><span>Azure subscription</span><select value={agentConfig.azureSubscription} onChange={(event) => setAgentConfig((current) => ({ ...current, azureSubscription: event.target.value }))}>{azureDeploymentSubscriptions.map((subscription) => <option key={subscription} value={subscription}>{subscription}</option>)}</select></label><label><span>Resource group</span><select value={agentConfig.resourceGroup} onChange={(event) => setAgentConfig((current) => ({ ...current, resourceGroup: event.target.value }))}>{azureDeploymentResourceGroups.map((group) => <option key={group} value={group}>{group}</option>)}</select></label><label><span>Deployment service</span><select value={agentConfig.deploymentServiceType} onChange={(event) => {
+})}</div>{!iamLoading && iamUsers.length === 0 && <div className="empty-state">No users found.</div>}</div> : accountPanel === 'AI Agent' ? <div className="agent-panel"><div className="agent-header"><div><span className="panel-kicker">AI AGENT</span><strong>Deployment workflow generator</strong></div></div>
+<div className="azure-resource-connection">
+  <div className="azure-resource-toolbar">
+    <div><strong>{azureResourceManagerConnected ? azureSubscriptionName : 'Azure subscription'}</strong><small>{azureResourceManagerConnected ? `${azureResourceInventory?.resources.length ?? 0} live resources` : 'Connect a service principal to load live resources'}</small></div>
+    {azureResourceManagerConnected && <div className="agent-actions"><button className="outline-button small-outline" type="button" onClick={() => void refreshAzureResourceInventory()} disabled={azureResourceLoading}>{azureResourceLoading ? 'Refreshing…' : 'Refresh resources'}</button><button className="outline-button small-outline" type="button" onClick={() => { void disconnectAzureSubscription().catch((error) => setAzureResourceError(error instanceof Error ? error.message : 'Could not disconnect Azure.')) }}>Disconnect</button></div>}
+  </div>
+  {azureResourceError && <div className="data-warning" role="alert"><AlertTriangle size={15} />{azureResourceError}</div>}
+  {azureResourceManagerConnected && azureResourceInventory && <div className="azure-resource-list" aria-label="Azure subscription resources">
+    <div className="azure-resource-list-heading"><strong>Live inventory</strong><span>Updated {relativeTime(azureResourceInventory.syncedAt)}</span></div>
+    {azureResourceInventory.resources.length ? azureResourceInventory.resources.map((resource) => <div className="azure-resource-row" key={resource.id}>
+      <span><strong>{resource.name}</strong><small>{resource.type}</small></span><span><strong>{resource.resourceGroup || 'No resource group'}</strong><small>{resource.location || 'Location unavailable'}</small></span>
+    </div>) : <div className="azure-resource-empty">No resources found in this subscription.</div>}
+  </div>}
+  {!azureResourceManagerConnected && <form className="azure-resource-form" onSubmit={(event) => void connectAzureSubscription(event)}>
+    <label><span>Tenant ID</span><input required value={azureCredentials.tenantId} onChange={(event) => setAzureCredentials((current) => ({ ...current, tenantId: event.target.value }))} autoComplete="off" /></label>
+    <label><span>Client ID</span><input required value={azureCredentials.clientId} onChange={(event) => setAzureCredentials((current) => ({ ...current, clientId: event.target.value }))} autoComplete="off" /></label>
+    <label><span>Subscription ID</span><input required value={azureCredentials.subscriptionId} onChange={(event) => setAzureCredentials((current) => ({ ...current, subscriptionId: event.target.value }))} autoComplete="off" /></label>
+    <label><span>Client secret</span><input required type="password" value={azureCredentials.clientSecret} onChange={(event) => setAzureCredentials((current) => ({ ...current, clientSecret: event.target.value }))} autoComplete="new-password" /><small>Enter the secret VALUE shown when created, not the secret ID.</small></label>
+    <button className="submit-button" type="submit" disabled={azureResourceConnecting}>{azureResourceConnecting ? 'Connecting…' : 'Connect Azure subscription'}</button>
+  </form>}
+</div>
+<div className="agent-form">
+  <label><span>Pipeline type</span><div className="agent-selector"><button type="button" className={agentProvider === 'GitHub Actions' ? 'active' : ''} onClick={() => setAgentProvider('GitHub Actions')}>GitHub Actions</button><button type="button" className={agentProvider === 'Azure DevOps' ? 'active' : ''} onClick={() => setAgentProvider('Azure DevOps')}>Azure DevOps</button></div></label>
+  <label><span>Azure subscription</span><select value={agentConfig.azureSubscription} onChange={(event) => setAgentConfig((current) => ({ ...current, azureSubscription: event.target.value }))}>{azureDeploymentSubscriptions.map((subscription) => <option key={subscription.id} value={subscription.id}>{subscription.name}</option>)}</select></label>
+  <label><span>Resource group</span><select value={agentConfig.resourceGroup} disabled={azureResourceManagerConnected && azureDeploymentResourceGroups.length === 0} onChange={(event) => setAgentConfig((current) => ({ ...current, resourceGroup: event.target.value }))}>{azureDeploymentResourceGroups.length ? azureDeploymentResourceGroups.map((group) => <option key={group} value={group}>{group}{!azureResourceManagerConnected ? ' (demo)' : ''}</option>) : <option value="">No resource groups found</option>}</select></label>
+  <label><span>Deployment service</span><select value={agentConfig.deploymentServiceType} onChange={(event) => {
   const deploymentServiceType = event.target.value
   const nextServiceName = azureServiceNamesByType[deploymentServiceType]?.[0] ?? agentConfig.serviceName
-  setAgentConfig((current) => ({ ...current, deploymentServiceType, serviceName: nextServiceName }))
-}}>{Object.keys(azureServiceNamesByType).map((serviceType) => <option key={serviceType} value={serviceType}>{serviceType}</option>)}</select></label><label><span>Service name</span><select value={agentConfig.serviceName} onChange={(event) => setAgentConfig((current) => ({ ...current, serviceName: event.target.value }))}>{(azureServiceNamesByType[agentConfig.deploymentServiceType] || ['payments-api-prod']).map((serviceName) => <option key={serviceName} value={serviceName}>{serviceName}</option>)}</select></label><label><span>Project name</span><input value={agentConfig.projectName} onChange={(event) => setAgentConfig((current) => ({ ...current, projectName: event.target.value }))} /></label><label><span>Environment</span><select value={agentConfig.environment} onChange={(event) => setAgentConfig((current) => ({ ...current, environment: event.target.value }))}><option>All environments</option><option>Development</option><option>Staging</option><option>Production</option></select></label><label><span>Container image</span><input value={agentConfig.imageName} onChange={(event) => setAgentConfig((current) => ({ ...current, imageName: event.target.value }))} /></label><label><span>Build command</span><input value={agentConfig.buildCommand} onChange={(event) => setAgentConfig((current) => ({ ...current, buildCommand: event.target.value }))} /></label><label><span>Deploy command</span><input value={agentConfig.deployCommand} onChange={(event) => setAgentConfig((current) => ({ ...current, deployCommand: event.target.value }))} /></label><div className="agent-actions"><button className="submit-button" type="button" onClick={buildDeploymentPipeline}>Generate pipeline</button><button className="outline-button small-outline" type="button" onClick={async () => { if (!generatedPipeline) return; try { await navigator.clipboard.writeText(generatedPipeline); setNotice('Deployment YAML copied to clipboard.'); addNotification('Deployment YAML copied', 'The generated pipeline has been copied to your clipboard.'); } catch { setNotice('Clipboard access is unavailable. Copy the YAML from the editor below.'); } }}>Copy YAML</button></div></div>{generatedPipeline && <div className="agent-output"><label><span>Generated YAML</span><textarea readOnly value={generatedPipeline} /></label></div>}</div> : <div className="settings-list"><label className="setting-row"><span><strong>Auto-sync connected sources</strong><small>Refresh GitHub and Azure DevOps data every 5 minutes.</small></span><input type="checkbox" checked={autoSync} onChange={(event) => updateAutoSync(event.target.checked)} /></label><label className="setting-row"><span><strong>Compact repository rows</strong><small>Reduce row height in repository tables.</small></span><input type="checkbox" checked={compactRows} onChange={(event) => updateCompactRows(event.target.checked)} /></label><div className="settings-note"><LockKeyhole size={15} /> Preferences are saved in this browser.</div></div>}<footer><button className="outline-button" onClick={() => setAccountPanel(null)}>Done</button></footer></section></div>}
+  const selectedResource = azureResourceInventory?.resources.find((resource) => resource.name === nextServiceName)
+  setAgentConfig((current) => ({ ...current, deploymentServiceType, serviceName: nextServiceName, ...(selectedResource?.resourceGroup ? { resourceGroup: selectedResource.resourceGroup } : {}) }))
+}}>{Object.keys(azureServiceNamesByType).map((serviceType) => <option key={serviceType} value={serviceType}>{serviceType}{!azureResourceManagerConnected ? ' (demo)' : ''}</option>)}</select></label>
+  <label><span>Service name</span><select value={azureServiceNamesByType[agentConfig.deploymentServiceType]?.includes(agentConfig.serviceName) ? agentConfig.serviceName : ''} disabled={azureResourceManagerConnected && !azureServiceNamesByType[agentConfig.deploymentServiceType]?.length} onChange={(event) => {
+  const selectedResource = azureResourceInventory?.resources.find((resource) => resource.name === event.target.value)
+  setAgentConfig((current) => ({ ...current, serviceName: event.target.value, ...(selectedResource?.resourceGroup ? { resourceGroup: selectedResource.resourceGroup } : {}) }))
+}}>{azureServiceNamesByType[agentConfig.deploymentServiceType]?.length ? azureServiceNamesByType[agentConfig.deploymentServiceType].map((serviceName) => <option key={serviceName} value={serviceName}>{serviceName}{!azureResourceManagerConnected ? ' (demo)' : ''}</option>) : <option value="">No matching Azure service found</option>}</select></label>
+  <label><span>Project name</span><input value={agentConfig.projectName} onChange={(event) => setAgentConfig((current) => ({ ...current, projectName: event.target.value }))} /></label>
+  <label><span>Environment</span><select value={agentConfig.environment} onChange={(event) => setAgentConfig((current) => ({ ...current, environment: event.target.value }))}><option>All environments</option><option>Development</option><option>Staging</option><option>Production</option></select></label>
+  <label><span>Container image</span><input value={agentConfig.imageName} onChange={(event) => setAgentConfig((current) => ({ ...current, imageName: event.target.value }))} /></label>
+  <label><span>Build command</span><input value={agentConfig.buildCommand} onChange={(event) => setAgentConfig((current) => ({ ...current, buildCommand: event.target.value }))} /></label>
+  <label><span>Deploy command</span><input value={agentConfig.deployCommand} onChange={(event) => setAgentConfig((current) => ({ ...current, deployCommand: event.target.value }))} /></label>
+  <div className="agent-actions"><button className="submit-button" type="button" onClick={buildDeploymentPipeline}>Generate pipeline</button><button className="outline-button small-outline" type="button" onClick={async () => { if (!generatedPipeline) return; try { await navigator.clipboard.writeText(generatedPipeline); setNotice('Deployment YAML copied to clipboard.'); addNotification('Deployment YAML copied', 'The generated pipeline has been copied to your clipboard.'); } catch { setNotice('Clipboard access is unavailable. Copy the YAML from the editor below.'); } }}>Copy YAML</button></div></div>{generatedPipeline && <div className="agent-output"><label><span>Generated YAML</span><textarea readOnly value={generatedPipeline} /></label></div>}</div> : <div className="settings-list"><label className="setting-row"><span><strong>Auto-sync connected sources</strong><small>Refresh GitHub and Azure DevOps data every 5 minutes.</small></span><input type="checkbox" checked={autoSync} onChange={(event) => updateAutoSync(event.target.checked)} /></label><label className="setting-row"><span><strong>Compact repository rows</strong><small>Reduce row height in repository tables.</small></span><input type="checkbox" checked={compactRows} onChange={(event) => updateCompactRows(event.target.checked)} /></label><div className="settings-note"><LockKeyhole size={15} /> Preferences are saved in this browser.</div></div>}<footer><button className="outline-button" onClick={() => setAccountPanel(null)}>Done</button></footer></section></div>}
     </div>
   )
 }

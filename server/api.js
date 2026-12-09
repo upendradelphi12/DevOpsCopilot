@@ -99,6 +99,14 @@ function sendJson(response, status, value, headers = {}) {
   response.end(JSON.stringify(value))
 }
 
+function scanSignalFor(response) {
+  const controller = new AbortController()
+  response.once('close', () => {
+    if (!response.writableEnded) controller.abort()
+  })
+  return controller.signal
+}
+
 function cookiesFrom(request) {
   return Object.fromEntries((request.headers.cookie || '').split(';').map((cookie) => {
     const separator = cookie.indexOf('=')
@@ -178,10 +186,16 @@ function loadProviderCredentials(accountId) {
   const rows = database.prepare('SELECT provider, encrypted_token, config_json FROM provider_credentials WHERE account_id = ?').all(accountId)
   const credentials = {}
   for (const row of rows) {
-    const token = decryptProviderToken(row.encrypted_token)
-    const configuration = JSON.parse(row.config_json)
-    if (row.provider === 'github') credentials.github = { token, ...configuration }
-    if (row.provider === 'azure') credentials.azureDevOps = { token, ...configuration }
+    try {
+      const token = decryptProviderToken(row.encrypted_token)
+      const configuration = JSON.parse(row.config_json)
+      if (row.provider === 'github') credentials.github = { token, ...configuration }
+      if (row.provider === 'azure') credentials.azureDevOps = { token, ...configuration }
+      if (row.provider === 'azure-resource-manager') credentials.azureResourceManager = { ...JSON.parse(token), ...configuration }
+      if (row.provider === 'sonarcloud') credentials.sonarCloud = { token, ...configuration }
+    } catch {
+      console.warn(`Unable to restore the saved ${row.provider} connection; sign-in will continue without it.`)
+    }
   }
   return credentials
 }
@@ -195,6 +209,8 @@ function createAccountSession(response, user, status = 200) {
     session.githubUser = credentials.github.profile
   }
   if (credentials.azureDevOps) session.azureDevOps = credentials.azureDevOps
+  if (credentials.azureResourceManager) session.azureResourceManager = credentials.azureResourceManager
+  if (credentials.sonarCloud) session.sonarCloud = credentials.sonarCloud
   sessions.set(id, session)
   setSessionCookie(response, id)
   sendJson(response, status, { user: publicAccount(user) })
@@ -249,8 +265,9 @@ function pinHash(userId, pin) {
 
 async function githubRequest(token, path, options = {}) {
   const apiBase = process.env.GITHUB_API_BASE_URL || 'https://api.github.com'
+  const { signal: scanSignal, ...fetchOptions } = options
   const response = await fetch(`${apiBase}${path}`, {
-    ...options,
+    ...fetchOptions,
     headers: {
       Accept: 'application/vnd.github+json',
       Authorization: `Bearer ${token}`,
@@ -258,7 +275,7 @@ async function githubRequest(token, path, options = {}) {
       'User-Agent': 'Sentinel-Ops-DevSecOps-Dashboard',
       ...options.headers,
     },
-    signal: AbortSignal.timeout(15000),
+    signal: scanSignal ? AbortSignal.any([scanSignal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
   })
   let body = null
   if (response.status !== 204) {
@@ -267,24 +284,170 @@ async function githubRequest(token, path, options = {}) {
   return { response, body }
 }
 
+async function sonarCloudRequest(token, path) {
+  const apiBase = process.env.SONARCLOUD_API_BASE_URL || 'https://sonarcloud.io'
+  const authorization = Buffer.from(`${token}:`).toString('base64')
+  const response = await fetch(`${apiBase}${path}`, {
+    headers: { Accept: 'application/json', Authorization: `Basic ${authorization}` },
+    signal: AbortSignal.timeout(15000),
+  })
+  let body = null
+  try { body = await response.json() } catch { body = null }
+  return { response, body }
+}
+
+async function syncSonarCloudData(configuration) {
+  const projectKey = encodeURIComponent(configuration.projectKey)
+  const organization = encodeURIComponent(configuration.organization)
+  const metricKeys = 'alert_status,bugs,vulnerabilities,code_smells,coverage,duplicated_lines_density,ncloc,reliability_rating,security_rating,sqale_rating'
+  const [gateResult, measuresResult] = await Promise.all([
+    sonarCloudRequest(configuration.token, `/api/qualitygates/project_status?projectKey=${projectKey}&organization=${organization}`),
+    sonarCloudRequest(configuration.token, `/api/measures/component?component=${projectKey}&metricKeys=${metricKeys}&organization=${organization}`),
+  ])
+  for (const result of [gateResult, measuresResult]) {
+    if (result.response.status === 401 || result.response.status === 403) {
+      return { error: 'SonarCloud rejected the token or project access. Check the token and project permissions.', status: result.response.status }
+    }
+  }
+  if (!gateResult.response.ok || !gateResult.body?.projectStatus) {
+    return { error: gateResult.body?.errors?.[0]?.msg || `Could not load the SonarCloud quality gate (${gateResult.response.status}).`, status: gateResult.response.status || 502 }
+  }
+  if (!measuresResult.response.ok || !measuresResult.body?.component) {
+    return { error: measuresResult.body?.errors?.[0]?.msg || `Could not load SonarCloud measures (${measuresResult.response.status}).`, status: measuresResult.response.status || 502 }
+  }
+  const measures = Object.fromEntries((measuresResult.body.component.measures || []).map((measure) => [measure.metric, measure.value]))
+  const gate = gateResult.body.projectStatus
+  return {
+    organization: configuration.organization,
+    projectKey: configuration.projectKey,
+    projectName: configuration.projectName || measuresResult.body.component.name || configuration.projectKey,
+    projectUrl: `https://sonarcloud.io/project/overview?id=${encodeURIComponent(configuration.projectKey)}&organization=${encodeURIComponent(configuration.organization)}`,
+    qualityGate: gate.status,
+    conditions: gate.conditions || [],
+    measures: {
+      bugs: Number(measures.bugs || 0),
+      vulnerabilities: Number(measures.vulnerabilities || 0),
+      codeSmells: Number(measures.code_smells || 0),
+      coverage: measures.coverage == null ? null : Number(measures.coverage),
+      duplicatedLinesDensity: measures.duplicated_lines_density == null ? null : Number(measures.duplicated_lines_density),
+      linesOfCode: Number(measures.ncloc || 0),
+      reliabilityRating: measures.reliability_rating || null,
+      securityRating: measures.security_rating || null,
+      maintainabilityRating: measures.sqale_rating || null,
+    },
+    analyzedAt: measuresResult.body.component.analysisDate || null,
+    syncedAt: new Date().toISOString(),
+  }
+}
+
 async function azureRequest(token, organization, path, options = {}) {
   const credentials = Buffer.from(`:${token}`).toString('base64')
   const apiBase = process.env.AZURE_DEVOPS_API_BASE_URL || 'https://dev.azure.com'
+  const { signal: scanSignal, ...fetchOptions } = options
   const response = await fetch(`${apiBase}/${encodeURIComponent(organization)}${path}`, {
-    ...options,
+    ...fetchOptions,
     headers: {
       Accept: 'application/json',
       Authorization: `Basic ${credentials}`,
       'Content-Type': 'application/json',
       ...options.headers,
     },
-    signal: AbortSignal.timeout(15000),
+    signal: scanSignal ? AbortSignal.any([scanSignal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
   })
   let body = null
   if (response.status !== 204) {
     try { body = await response.json() } catch { body = null }
   }
   return { response, body }
+}
+
+async function getAzureManagementToken(credentials) {
+  const tokenUrl = process.env.AZURE_OAUTH_TOKEN_URL || `https://login.microsoftonline.com/${encodeURIComponent(credentials.tenantId)}/oauth2/v2.0/token`
+  const response = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: credentials.clientId,
+      client_secret: credentials.clientSecret,
+      scope: 'https://management.azure.com/.default',
+      grant_type: 'client_credentials',
+    }),
+    signal: AbortSignal.timeout(15000),
+  })
+  const body = await response.json().catch(() => null)
+  if (!response.ok || typeof body?.access_token !== 'string') {
+    const description = typeof body?.error_description === 'string'
+      ? [...body.error_description].filter((character) => {
+        const code = character.charCodeAt(0)
+        return code > 31 && code !== 127
+      }).join('').replaceAll(credentials.clientSecret, '[redacted]').slice(0, 360).trim()
+      : ''
+    const errorCode = typeof body?.error === 'string' ? body.error : ''
+    const guidance = /AADSTS7000215|AADSTS7000222/i.test(description)
+      ? ' Use the client secret VALUE (not its ID) and create a new secret if it has expired.'
+      : /AADSTS700016/i.test(description)
+        ? ' Check that the client ID belongs to an app registered in the selected tenant.'
+        : ''
+    const detail = description || (errorCode ? `Entra ID returned ${errorCode}.` : '')
+    const error = new Error(`Azure could not issue a subscription access token.${detail ? ` ${detail}` : ' Check the service principal credentials and tenant.'}${guidance}`)
+    error.status = response.status === 400 || response.status === 401 ? 401 : 502
+    throw error
+  }
+  return body.access_token
+}
+
+async function azureManagementRequest(accessToken, pathOrUrl) {
+  const apiBase = process.env.AZURE_RESOURCE_MANAGER_API_BASE_URL || 'https://management.azure.com'
+  const baseUrl = new URL(apiBase)
+  const url = new URL(pathOrUrl, `${baseUrl.origin}/`)
+  if (url.origin !== baseUrl.origin) throw new Error('Azure returned an unexpected resource URL.')
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json', Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(15000),
+  })
+  const body = await response.json().catch(() => null)
+  return { response, body }
+}
+
+async function loadAzureResourceInventory(credentials) {
+  const accessToken = await getAzureManagementToken(credentials)
+  const subscriptionPath = `/subscriptions/${encodeURIComponent(credentials.subscriptionId)}?api-version=2022-12-01`
+  const { response: subscriptionResponse, body: subscriptionBody } = await azureManagementRequest(accessToken, subscriptionPath)
+  if (!subscriptionResponse.ok) {
+    const error = new Error(subscriptionResponse.status === 403
+      ? 'The service principal cannot read this subscription. Grant it Reader access and try again.'
+      : 'Azure could not verify this subscription. Check its ID and service principal access.')
+    error.status = subscriptionResponse.status === 401 ? 401 : subscriptionResponse.status === 403 ? 403 : 400
+    throw error
+  }
+
+  const resources = []
+  let nextUrl = `/subscriptions/${encodeURIComponent(credentials.subscriptionId)}/resources?api-version=2021-04-01`
+  for (let page = 0; nextUrl && page < 20; page += 1) {
+    const { response, body } = await azureManagementRequest(accessToken, nextUrl)
+    if (!response.ok || !Array.isArray(body?.value)) {
+      const error = new Error(response.status === 403
+        ? 'The service principal cannot list resources in this subscription. Grant it Reader access and try again.'
+        : 'Azure could not load resources for this subscription.')
+      error.status = response.status === 401 ? 401 : response.status === 403 ? 403 : 502
+      throw error
+    }
+    resources.push(...body.value.map((resource) => ({
+      id: resource.id,
+      name: resource.name,
+      type: resource.type,
+      resourceGroup: resource.resourceGroup || resource.id?.match(/\/resourceGroups\/([^/]+)/i)?.[1] || '',
+      location: resource.location || '',
+    })))
+    nextUrl = typeof body.nextLink === 'string' ? body.nextLink : ''
+  }
+
+  return {
+    subscription: { id: subscriptionBody.subscriptionId || credentials.subscriptionId, name: subscriptionBody.displayName || credentials.subscriptionId },
+    resources,
+    resourceGroups: [...new Set(resources.map((resource) => resource.resourceGroup).filter(Boolean))].sort(),
+    syncedAt: new Date().toISOString(),
+  }
 }
 
 async function readJson(request) {
@@ -298,10 +461,10 @@ async function readJson(request) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
-async function listRepositories(token) {
+async function listRepositories(token, signal) {
   const repositories = []
   for (let page = 1; page <= 10; page += 1) {
-    const { response, body } = await githubRequest(token, `/user/repos?per_page=100&page=${page}&sort=updated&direction=desc&affiliation=owner,collaborator,organization_member`)
+    const { response, body } = await githubRequest(token, `/user/repos?per_page=100&page=${page}&sort=updated&direction=desc&affiliation=owner,collaborator,organization_member`, { signal })
     if (!response.ok) return { error: body?.message || `GitHub returned ${response.status}`, status: response.status }
     if (!Array.isArray(body)) return { error: 'GitHub returned an unexpected repository response', status: 502 }
     repositories.push(...body)
@@ -310,15 +473,15 @@ async function listRepositories(token) {
   return { repositories }
 }
 
-async function collectRepoData(token, repo) {
+async function collectRepoData(token, repo, signal) {
   const owner = encodeURIComponent(repo.owner.login)
   const name = encodeURIComponent(repo.name)
   const base = `/repos/${owner}/${name}`
   const [codeAlerts, dependabotAlerts, secretAlerts, pullRequests] = await Promise.all([
-    githubRequest(token, `${base}/code-scanning/alerts?state=open&per_page=100`),
-    githubRequest(token, `${base}/dependabot/alerts?state=open&per_page=100`),
-    githubRequest(token, `${base}/secret-scanning/alerts?state=open&per_page=100`),
-    githubRequest(token, `${base}/pulls?state=open&per_page=100`),
+    githubRequest(token, `${base}/code-scanning/alerts?state=open&per_page=100`, { signal }),
+    githubRequest(token, `${base}/dependabot/alerts?state=open&per_page=100`, { signal }),
+    githubRequest(token, `${base}/secret-scanning/alerts?state=open&per_page=100`, { signal }),
+    githubRequest(token, `${base}/pulls?state=open&per_page=100`, { signal }),
   ])
 
   const issues = []
@@ -366,8 +529,8 @@ async function mapWithLimit(items, limit, mapper) {
   return results
 }
 
-async function syncGitHubData(token) {
-  const listed = await listRepositories(token)
+async function syncGitHubData(token, signal) {
+  const listed = await listRepositories(token, signal)
   if (listed.error) return listed
 
   const repos = listed.repositories.map((repo) => ({
@@ -385,7 +548,7 @@ async function syncGitHubData(token) {
   }))
 
   const scannedRepos = listed.repositories.filter((repo) => !repo.archived).slice(0, 25)
-  const details = await mapWithLimit(scannedRepos, 5, (repo) => collectRepoData(token, repo))
+  const details = await mapWithLimit(scannedRepos, 5, (repo) => collectRepoData(token, repo, signal))
   const findings = details.flatMap((entry) => entry.issues)
   const pullRequests = details.flatMap((entry) => entry.pullRequests)
   const unavailable = [...new Set(details.flatMap((entry) => entry.unavailable))]
@@ -401,8 +564,8 @@ async function syncGitHubData(token) {
   }
 }
 
-async function syncAzureData(token, organization) {
-  const projectsResult = await azureRequest(token, organization, '/_apis/projects?$top=1000&api-version=7.1')
+async function syncAzureData(token, organization, signal) {
+  const projectsResult = await azureRequest(token, organization, '/_apis/projects?$top=1000&api-version=7.1', { signal })
   if (projectsResult.response.status === 401 || projectsResult.response.status === 203) {
     return { error: 'Azure DevOps rejected this PAT. Check the token and organization.', status: 401 }
   }
@@ -413,21 +576,29 @@ async function syncAzureData(token, organization) {
   const projects = projectsResult.body.value
   const projectResults = await mapWithLimit(projects, 5, async (project) => {
     const projectPath = `/${encodeURIComponent(project.name)}`
-    const repositoriesResult = await azureRequest(token, organization, `${projectPath}/_apis/git/repositories?api-version=7.1`)
+    const repositoriesResult = await azureRequest(token, organization, `${projectPath}/_apis/git/repositories?api-version=7.1`, { signal })
     const isIgnorableRepoProjectIssue = [400, 404].includes(repositoriesResult.response.status)
     if (isIgnorableRepoProjectIssue) {
       return { repositories: [] }
     }
     if (!repositoriesResult.response.ok || !Array.isArray(repositoriesResult.body?.value)) {
-      return { repositories: [], warning: repositoriesResult.body?.message || `Could not list repositories for project ${project.name}.` }
+      const status = repositoriesResult.response.status
+      if (status === 401 || status === 403) {
+        return {
+          repositories: [],
+          warning: `Cannot read Git repositories in project ${project.name} (HTTP ${status}). Ensure the PAT has Code (Read) permission and your account has access to this project.`,
+        }
+      }
+      const detail = repositoriesResult.body?.message
+      return { repositories: [], warning: `Could not list repositories for project ${project.name} (HTTP ${status})${detail ? `: ${detail}` : '.'}` }
     }
     return { repositories: repositoriesResult.body.value.map((repository) => ({ ...repository, projectName: project.name, projectId: project.id })) }
   })
-  const projectWarning = projectResults.find((result) => result.warning)?.warning
+  const projectWarnings = [...new Set(projectResults.map((result) => result.warning).filter(Boolean))]
   const azureRepositories = projectResults.flatMap((result) => result.repositories)
   const prResults = await mapWithLimit(azureRepositories.slice(0, 100), 5, async (repository) => {
     const path = `/${encodeURIComponent(repository.projectId)}/_apis/git/repositories/${encodeURIComponent(repository.id)}/pullrequests?searchCriteria.status=active&$top=100&api-version=7.1`
-    const result = await azureRequest(token, organization, path)
+    const result = await azureRequest(token, organization, path, { signal })
     if (!result.response.ok || !Array.isArray(result.body?.value)) {
       return { error: result.body?.message || `Could not list pull requests for ${repository.name}.`, pullRequests: [] }
     }
@@ -476,7 +647,7 @@ async function syncAzureData(token, organization) {
     pullRequests,
     totalRepositoryCount: repositories.length,
     scannedRepositoryCount: Math.min(azureRepositories.length, 100),
-    unavailable: [projectWarning, pullRequestError].filter(Boolean),
+    unavailable: [...projectWarnings, pullRequestError].filter(Boolean),
     syncedAt: new Date().toISOString(),
   }
 }
@@ -533,20 +704,21 @@ const server = http.createServer(async (request, response) => {
   if (request.method === 'POST' && url.pathname === '/api/auth/login') {
     let input
     try { input = await readJson(request) } catch {
-      sendJson(response, 400, { error: 'Enter your username and password.' })
+      sendJson(response, 400, { error: 'Enter your username or email and password.' })
       return
     }
-    const username = typeof input.username === 'string' ? input.username.trim() : ''
+    const identifierValue = typeof input.identifier === 'string' ? input.identifier : input.username
+    const identifier = typeof identifierValue === 'string' ? identifierValue.trim() : ''
     const password = typeof input.password === 'string' ? input.password : ''
-    if (!username || !password || password.length > 128) {
-      sendJson(response, 400, { error: 'Enter your username and password.' })
+    if (!identifier || identifier.length > 254 || !password || password.length > 128) {
+      sendJson(response, 400, { error: 'Enter your username or email and password.' })
       return
     }
     if (rateLimited(`login:${request.socket.remoteAddress || 'local'}`, 12, 15 * 60 * 1000)) {
       sendJson(response, 429, { error: 'Too many sign-in attempts. Try again later.' })
       return
     }
-    const user = database.prepare('SELECT id, username, email, password_hash, password_salt FROM users WHERE username = ? COLLATE NOCASE').get(username)
+    const user = database.prepare('SELECT id, username, email, password_hash, password_salt FROM users WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE').get(identifier, identifier)
     const salt = user?.password_salt || 'devsecops-copilot-dummy-salt'
     const hash = await passwordHash(password, salt)
     if (!user || !hashesMatch(hash, user.password_hash)) {
@@ -845,6 +1017,77 @@ const server = http.createServer(async (request, response) => {
     return
   }
 
+  if (request.method === 'POST' && url.pathname === '/api/sonarcloud/connect') {
+    const sessionId = cookiesFrom(request)[sessionCookie]
+    const session = getSession(request)
+    const registeredAccount = session?.accountId ? database.prepare('SELECT id FROM users WHERE id = ?').get(session.accountId) : null
+    if (!sessionId || !session || !registeredAccount) {
+      sendJson(response, 401, { error: 'Sign in before connecting SonarCloud.' })
+      return
+    }
+    let input
+    try { input = await readJson(request) } catch {
+      sendJson(response, 400, { error: 'Enter the SonarCloud organization, project key, and user token.' })
+      return
+    }
+    const organization = typeof input.organization === 'string' ? input.organization.trim() : ''
+    const projectKey = typeof input.projectKey === 'string' ? input.projectKey.trim() : ''
+    const token = typeof input.token === 'string' ? input.token.trim() : ''
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{1,99}$/.test(organization) || !/^[A-Za-z0-9_.:-]{1,255}$/.test(projectKey) || token.length < 8 || token.length > 512 || /\s/.test(token)) {
+      sendJson(response, 400, { error: 'Enter a valid SonarCloud organization, project key, and user token.' })
+      return
+    }
+    const credentials = { organization, projectKey, token }
+    try {
+      const data = await syncSonarCloudData(credentials)
+      if (data.error) {
+        sendJson(response, data.status, { error: data.error })
+        return
+      }
+      const savedConfiguration = { organization, projectKey, projectName: data.projectName }
+      saveProviderCredential(session.accountId, 'sonarcloud', token, savedConfiguration)
+      session.sonarCloud = { token, ...savedConfiguration }
+      session.expiresAt = Date.now() + sessionLifetime
+      sessions.set(sessionId, session)
+      setSessionCookie(response, sessionId)
+      sendJson(response, 200, data)
+    } catch (error) {
+      sendJson(response, 502, { error: error instanceof Error && error.name === 'TimeoutError' ? 'SonarCloud did not respond in time.' : 'Could not reach SonarCloud.' })
+    }
+    return
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/sonarcloud/data') {
+    const session = getSession(request)
+    if (!session?.sonarCloud) {
+      sendJson(response, 401, { error: 'SonarCloud is not connected.' })
+      return
+    }
+    try {
+      const data = await syncSonarCloudData(session.sonarCloud)
+      if (data.error) {
+        sendJson(response, data.status, { error: data.error })
+        return
+      }
+      sendJson(response, 200, data)
+    } catch (error) {
+      sendJson(response, 502, { error: error instanceof Error && error.name === 'TimeoutError' ? 'SonarCloud did not respond in time.' : 'Could not load SonarCloud quality results.' })
+    }
+    return
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/sonarcloud/disconnect') {
+    const session = getSession(request)
+    if (!session?.sonarCloud) {
+      sendJson(response, 401, { error: 'SonarCloud is not connected.' })
+      return
+    }
+    database.prepare('DELETE FROM provider_credentials WHERE account_id = ? AND provider = ?').run(session.accountId, 'sonarcloud')
+    delete session.sonarCloud
+    sendJson(response, 200, { connected: false })
+    return
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/azure/connect') {
     const sessionId = cookiesFrom(request)[sessionCookie]
     const session = getSession(request)
@@ -899,6 +1142,77 @@ const server = http.createServer(async (request, response) => {
     return
   }
 
+  if (request.method === 'POST' && url.pathname === '/api/azure-resources/connect') {
+    const sessionId = cookiesFrom(request)[sessionCookie]
+    const session = getSession(request)
+    const registeredAccount = session?.accountId
+      ? database.prepare('SELECT id FROM users WHERE id = ?').get(session.accountId)
+      : null
+    if (!sessionId || !session || !registeredAccount) {
+      sendJson(response, 401, { error: 'Sign in before connecting an Azure subscription.' })
+      return
+    }
+    let input
+    try { input = await readJson(request) } catch {
+      sendJson(response, 400, { error: 'Enter the Azure tenant, client, subscription IDs, and client secret.' })
+      return
+    }
+    const credentials = {
+      tenantId: typeof input.tenantId === 'string' ? input.tenantId.trim() : '',
+      clientId: typeof input.clientId === 'string' ? input.clientId.trim() : '',
+      subscriptionId: typeof input.subscriptionId === 'string' ? input.subscriptionId.trim() : '',
+      clientSecret: typeof input.clientSecret === 'string' ? input.clientSecret : '',
+    }
+    const uuidPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i
+    if (!uuidPattern.test(credentials.tenantId) || !uuidPattern.test(credentials.clientId) || !uuidPattern.test(credentials.subscriptionId) || credentials.clientSecret.length < 8 || credentials.clientSecret.length > 4096) {
+      sendJson(response, 400, { error: 'Provide valid Azure tenant, client, and subscription IDs plus a client secret.' })
+      return
+    }
+    try {
+      const inventory = await loadAzureResourceInventory(credentials)
+      const savedCredentials = { ...credentials }
+      const configuration = { subscriptionName: inventory.subscription.name }
+      saveProviderCredential(session.accountId, 'azure-resource-manager', JSON.stringify(savedCredentials), configuration)
+      session.azureResourceManager = { ...savedCredentials, ...configuration }
+      session.expiresAt = Date.now() + sessionLifetime
+      sessions.set(sessionId, session)
+      setSessionCookie(response, sessionId)
+      sendJson(response, 200, inventory)
+    } catch (error) {
+      sendJson(response, error?.status || 502, { error: error instanceof Error ? error.message : 'Could not connect to the Azure subscription.' })
+    }
+    return
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/azure-resources/data') {
+    const session = getSession(request)
+    if (!session?.azureResourceManager) {
+      sendJson(response, 401, { error: 'Connect an Azure subscription to load live resources.' })
+      return
+    }
+    try {
+      const inventory = await loadAzureResourceInventory(session.azureResourceManager)
+      session.azureResourceManager.subscriptionName = inventory.subscription.name
+      sessions.set(cookiesFrom(request)[sessionCookie], session)
+      sendJson(response, 200, inventory)
+    } catch (error) {
+      sendJson(response, error?.status || 502, { error: error instanceof Error ? error.message : 'Could not load Azure subscription resources.' })
+    }
+    return
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/azure-resources/disconnect') {
+    const session = getSession(request)
+    if (!session?.azureResourceManager) {
+      sendJson(response, 401, { error: 'No Azure subscription is connected.' })
+      return
+    }
+    database.prepare('DELETE FROM provider_credentials WHERE account_id = ? AND provider = ?').run(session.accountId, 'azure-resource-manager')
+    delete session.azureResourceManager
+    sendJson(response, 200, { connected: false })
+    return
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/azure/disconnect') {
     const session = getSession(request)
     if (!session?.azureDevOps) {
@@ -917,14 +1231,16 @@ const server = http.createServer(async (request, response) => {
       sendJson(response, 401, { error: 'Azure DevOps is not connected. Connect an organization and PAT.' })
       return
     }
+    const scanSignal = scanSignalFor(response)
     try {
-      const data = await syncAzureData(session.azureDevOps.token, session.azureDevOps.organization)
+      const data = await syncAzureData(session.azureDevOps.token, session.azureDevOps.organization, scanSignal)
       if (data.error) {
         sendJson(response, data.status, { error: data.error })
         return
       }
       sendJson(response, 200, { ...data })
     } catch (error) {
+      if (scanSignal.aborted) return
       sendJson(response, 502, { error: error instanceof Error && error.name === 'TimeoutError' ? 'Azure DevOps took too long to return repository data.' : 'Could not load live data from Azure DevOps.' })
     }
     return
@@ -988,7 +1304,14 @@ const server = http.createServer(async (request, response) => {
       sendJson(response, 200, { user: null })
       return
     }
-    sendJson(response, 200, { user: session.user, githubConnected: Boolean(session.token), azureConnected: Boolean(session.azureDevOps), azureOrganization: session.azureDevOps?.organization || null })
+    sendJson(response, 200, {
+      user: session.user,
+      githubConnected: Boolean(session.token),
+      azureConnected: Boolean(session.azureDevOps),
+      azureOrganization: session.azureDevOps?.organization || null,
+      ...(session.sonarCloud ? { sonarCloudConnected: true, sonarCloudOrganization: session.sonarCloud.organization, sonarCloudProjectKey: session.sonarCloud.projectKey, sonarCloudProjectName: session.sonarCloud.projectName } : {}),
+      ...(session.azureResourceManager ? { azureResourceManagerConnected: true, azureSubscriptionName: session.azureResourceManager.subscriptionName } : {}),
+    })
     return
   }
 
@@ -1074,8 +1397,9 @@ const server = http.createServer(async (request, response) => {
       sendJson(response, 401, { error: 'GitHub session expired. Connect your account again.' })
       return
     }
+    const scanSignal = scanSignalFor(response)
     try {
-      const data = await syncGitHubData(session.token)
+      const data = await syncGitHubData(session.token, scanSignal)
       if (data.error) {
         if (data.status === 401) {
           sessions.delete(cookiesFrom(request)[sessionCookie])
@@ -1086,6 +1410,7 @@ const server = http.createServer(async (request, response) => {
       }
       sendJson(response, 200, { user: session.user, ...data })
     } catch (error) {
+      if (scanSignal.aborted) return
       sendJson(response, 502, { error: error instanceof Error && error.name === 'TimeoutError' ? 'GitHub took too long to return repository data.' : 'Could not load live data from GitHub.' })
     }
     return

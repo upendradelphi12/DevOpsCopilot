@@ -90,9 +90,55 @@ function sendJson(response, status, value) {
 }
 
 function createAzureMock() {
-  return http.createServer((request, response) => {
+  return http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://localhost')
     const authorization = request.headers.authorization || ''
+    if (url.pathname.startsWith('/api/')) {
+      if (authorization !== `Basic ${Buffer.from('synthetic-sonarcloud-token:').toString('base64')}`) {
+        sendJson(response, 401, { errors: [{ msg: 'Unauthorized' }] })
+        return
+      }
+      if (url.pathname === '/api/qualitygates/project_status') {
+        sendJson(response, 200, { projectStatus: { status: 'OK', conditions: [{ metricKey: 'coverage', status: 'OK', actualValue: '88.4' }] } })
+        return
+      }
+      if (url.pathname === '/api/measures/component') {
+        sendJson(response, 200, { component: { key: 'demo-org_demo-project', name: 'Demo Project', analysisDate: '2026-11-04T12:00:00+0000', measures: [
+          { metric: 'bugs', value: '2' },
+          { metric: 'vulnerabilities', value: '1' },
+          { metric: 'code_smells', value: '17' },
+          { metric: 'coverage', value: '88.4' },
+          { metric: 'duplicated_lines_density', value: '2.1' },
+          { metric: 'ncloc', value: '2450' },
+          { metric: 'reliability_rating', value: '2' },
+          { metric: 'security_rating', value: '1' },
+          { metric: 'sqale_rating', value: '1' },
+        ] } })
+        return
+      }
+    }
+    if (url.pathname === '/test-tenant/oauth2/v2.0/token') {
+      let formBody = ''
+      request.setEncoding('utf8')
+      for await (const chunk of request) formBody += chunk
+      if (new URLSearchParams(formBody).get('client_secret') === 'synthetic-invalid-client-secret') {
+        sendJson(response, 401, { error: 'invalid_client', error_description: 'AADSTS7000215: Invalid client secret is provided.' })
+        return
+      }
+      sendJson(response, 200, { access_token: 'synthetic-azure-arm-access-token' })
+      return
+    }
+    if (authorization === 'Bearer synthetic-azure-arm-access-token' && url.pathname === '/subscriptions/11111111-1111-4111-8111-111111111111') {
+      sendJson(response, 200, { subscriptionId: '11111111-1111-4111-8111-111111111111', displayName: 'Production Azure' })
+      return
+    }
+    if (authorization === 'Bearer synthetic-azure-arm-access-token' && url.pathname === '/subscriptions/11111111-1111-4111-8111-111111111111/resources') {
+      sendJson(response, 200, { value: [
+        { id: '/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-app-prod/providers/Microsoft.Web/sites/payments-api', name: 'payments-api', type: 'Microsoft.Web/sites', resourceGroup: 'rg-app-prod', location: 'eastus' },
+        { id: '/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-app-prod/providers/Microsoft.ContainerService/managedClusters/aks-prod', name: 'aks-prod', type: 'Microsoft.ContainerService/managedClusters', resourceGroup: 'rg-app-prod', location: 'eastus' },
+      ] })
+      return
+    }
     if (url.pathname.startsWith('/test-org/')) {
       const auth = Buffer.from(authorization.replace(/^Basic\s+/i, ''), 'base64').toString()
       if (auth !== ':synthetic-azure-pat-token') {
@@ -146,7 +192,7 @@ function createAzureMock() {
       sendJson(response, 200, { authenticatedUser: { id: '33333333-3333-4333-8333-333333333333' } })
       return
     }
-    if (url.pathname === '/test-org/11111111-1111-4111-8111-111111111111/_apis/git/repositories') {
+    if (url.pathname === '/test-org/Platform/_apis/git/repositories') {
       sendJson(response, 200, { value: [{ id: '22222222-2222-4222-8222-222222222222', name: 'azure-api', defaultBranch: 'refs/heads/main', webUrl: 'https://dev.azure.com/test-org/Platform/_git/azure-api', isDisabled: false }] })
       return
     }
@@ -181,6 +227,9 @@ function startApi() {
       SMTP_FROM: 'DevSecOps Copilot <no-reply@example.test>',
       RESET_PIN_SECRET: 'test-reset-pin-secret-0123456789-abcdefgh',
       AZURE_DEVOPS_API_BASE_URL: `http://127.0.0.1:${azureMockPort}`,
+      SONARCLOUD_API_BASE_URL: `http://127.0.0.1:${azureMockPort}`,
+      AZURE_OAUTH_TOKEN_URL: `http://127.0.0.1:${azureMockPort}/test-tenant/oauth2/v2.0/token`,
+      AZURE_RESOURCE_MANAGER_API_BASE_URL: `http://127.0.0.1:${azureMockPort}`,
       GITHUB_API_BASE_URL: `http://127.0.0.1:${azureMockPort}`,
       PROVIDER_TOKEN_KEY_PATH: join(temporaryDirectory, 'provider-token.key'),
     },
@@ -253,17 +302,56 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   assert.equal(providerDataWithoutAccount.status, 401)
   const correctPassword = await post('/api/auth/login', { username: account.username, password: account.password })
   assert.equal(correctPassword.status, 200)
+  const emailLogin = await post('/api/auth/login', { identifier: account.email.toUpperCase(), password: account.password })
+  assert.equal(emailLogin.status, 200)
+  assert.match(emailLogin.headers.get('set-cookie'), /HttpOnly/i)
   const sessionCookie = correctPassword.headers.get('set-cookie').split(';')[0]
   assert.match(correctPassword.headers.get('set-cookie'), /HttpOnly/i)
   const session = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: sessionCookie } })
   const loggedInSession = await session.json()
   assert.equal(loggedInSession.user.username, account.username)
 
+  const sonarConnect = await post('/api/sonarcloud/connect', {
+    organization: 'demo-org',
+    projectKey: 'demo-org_demo-project',
+    token: 'synthetic-sonarcloud-token',
+  }, sessionCookie)
+  assert.equal(sonarConnect.status, 200)
+  const sonarResults = await sonarConnect.json()
+  assert.equal(sonarResults.qualityGate, 'OK')
+  assert.equal(sonarResults.measures.bugs, 2)
+  assert.equal(sonarResults.measures.coverage, 88.4)
+  assert.equal(sonarResults.measures.linesOfCode, 2450)
+  assert.equal(JSON.stringify(sonarResults).includes('synthetic-sonarcloud-token'), false)
+
+  const invalidAzureConnect = await post('/api/azure-resources/connect', {
+    tenantId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    clientId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    subscriptionId: '11111111-1111-4111-8111-111111111111',
+    clientSecret: 'synthetic-invalid-client-secret',
+  }, sessionCookie)
+  assert.equal(invalidAzureConnect.status, 401)
+  const invalidAzureMessage = await invalidAzureConnect.json()
+  assert.match(invalidAzureMessage.error, /client secret VALUE/i)
+  assert.equal(invalidAzureMessage.error.includes('synthetic-invalid-client-secret'), false)
+
+  const azureSubscriptionConnect = await post('/api/azure-resources/connect', {
+    tenantId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    clientId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    subscriptionId: '11111111-1111-4111-8111-111111111111',
+    clientSecret: 'synthetic-azure-client-secret',
+  }, sessionCookie)
+  assert.equal(azureSubscriptionConnect.status, 200)
+  const azureInventory = await azureSubscriptionConnect.json()
+  assert.equal(azureInventory.subscription.name, 'Production Azure')
+  assert.deepEqual(azureInventory.resourceGroups, ['rg-app-prod'])
+  assert.equal(azureInventory.resources[0].name, 'payments-api')
+
   const azureConnect = await post('/api/azure/connect', { organization: 'test-org', token: 'synthetic-azure-pat-token' }, sessionCookie)
   assert.equal(azureConnect.status, 200)
   assert.equal((await azureConnect.json()).organization, 'test-org')
   const combinedSession = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: sessionCookie } })
-  assert.deepEqual(await combinedSession.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: false, azureConnected: true, azureOrganization: 'test-org' })
+  assert.deepEqual(await combinedSession.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: false, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
   const azureDataResponse = await fetch(`http://127.0.0.1:${apiPort}/api/azure/data`, { headers: { Cookie: sessionCookie } })
   assert.equal(azureDataResponse.status, 200)
   const azureData = await azureDataResponse.json()
@@ -279,7 +367,7 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   assert.equal(githubConnect.status, 200)
   assert.equal((await githubConnect.json()).githubUser.login, 'connected-github')
   const bothProvidersSession = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: sessionCookie } })
-  assert.deepEqual(await bothProvidersSession.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: true, azureConnected: true, azureOrganization: 'test-org' })
+  assert.deepEqual(await bothProvidersSession.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: true, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
   const githubDataResponse = await fetch(`http://127.0.0.1:${apiPort}/api/github/data`, { headers: { Cookie: sessionCookie } })
   assert.equal(githubDataResponse.status, 200)
   const githubData = await githubDataResponse.json()
@@ -309,7 +397,11 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   assert.equal(persistedLogin.status, 200)
   const persistedCookie = persistedLogin.headers.get('set-cookie').split(';')[0]
   const restoredProviders = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: persistedCookie } })
-  assert.deepEqual(await restoredProviders.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: true, azureConnected: true, azureOrganization: 'test-org' })
+  assert.deepEqual(await restoredProviders.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: true, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
+  const restoredSonarResponse = await fetch(`http://127.0.0.1:${apiPort}/api/sonarcloud/data`, { headers: { Cookie: persistedCookie } })
+  assert.equal((await restoredSonarResponse.json()).measures.codeSmells, 17)
+  const restoredInventoryResponse = await fetch(`http://127.0.0.1:${apiPort}/api/azure-resources/data`, { headers: { Cookie: persistedCookie } })
+  assert.equal((await restoredInventoryResponse.json()).resources[1].name, 'aks-prod')
   const restoredAzureData = await fetch(`http://127.0.0.1:${apiPort}/api/azure/data`, { headers: { Cookie: persistedCookie } })
   assert.equal((await restoredAzureData.json()).repos[0].name, 'azure-api')
   const restoredGithubData = await fetch(`http://127.0.0.1:${apiPort}/api/github/data`, { headers: { Cookie: persistedCookie } })
@@ -318,8 +410,50 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   const credentialDb = new DatabaseSync(join(temporaryDirectory, 'accounts.sqlite'), { readOnly: true })
   const savedCredentials = credentialDb.prepare('SELECT provider, encrypted_token FROM provider_credentials ORDER BY provider').all()
   credentialDb.close()
-  assert.deepEqual(savedCredentials.map((credential) => credential.provider), ['azure', 'github'])
+  assert.deepEqual(savedCredentials.map((credential) => credential.provider), ['azure', 'azure-resource-manager', 'github', 'sonarcloud'])
   assert.equal(savedCredentials.some((credential) => credential.encrypted_token.includes('synthetic')), false)
+})
+
+test('login continues when a saved provider credential cannot be decrypted', async () => {
+  temporaryDirectory = await mkdtemp(join(tmpdir(), 'devsecops-invalid-credential-test-'))
+  smtpServer = createMockSmtp()
+  smtpPort = await listen(smtpServer)
+  azureMockServer = createAzureMock()
+  azureMockPort = await listen(azureMockServer)
+  const portProbe = net.createServer()
+  apiPort = await listen(portProbe)
+  await new Promise((resolve, reject) => portProbe.close((error) => error ? reject(error) : resolve()))
+  startApi()
+  await waitForApi()
+
+  const account = { username: 'credential.recovery', email: 'credential-recovery@example.test', password: 'Password123!' }
+  const signup = await post('/api/auth/signup', account)
+  assert.equal(signup.status, 201)
+  const login = await post('/api/auth/login', { username: account.username, password: account.password })
+  const initialCookie = login.headers.get('set-cookie').split(';')[0]
+  const githubConnect = await post('/api/github/connect', { token: 'ghp_syntheticgithubpatvalue123456' }, initialCookie)
+  assert.equal(githubConnect.status, 200)
+  const azureConnect = await post('/api/azure/connect', { organization: 'test-org', token: 'synthetic-azure-pat-token' }, initialCookie)
+  assert.equal(azureConnect.status, 200)
+
+  await stopApi()
+  const credentialDb = new DatabaseSync(join(temporaryDirectory, 'accounts.sqlite'))
+  credentialDb.prepare('UPDATE provider_credentials SET encrypted_token = ? WHERE provider = ?').run('invalid-encrypted-token', 'github')
+  credentialDb.close()
+
+  startApi()
+  await waitForApi()
+  const restoredLogin = await post('/api/auth/login', { username: account.username, password: account.password })
+  assert.equal(restoredLogin.status, 200)
+  const restoredCookie = restoredLogin.headers.get('set-cookie').split(';')[0]
+  const restoredSession = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: restoredCookie } })
+  assert.deepEqual(await restoredSession.json(), {
+    user: { id: (await (await post('/api/auth/login', { username: account.username, password: account.password })).json()).user.id, username: account.username, name: account.username, login: account.username },
+    githubConnected: false,
+    azureConnected: true,
+    azureOrganization: 'test-org',
+  })
+  await stopApi()
 })
 
 test('GitHub review updates existing review when provider returns 422 duplicate review', async () => {
@@ -435,6 +569,7 @@ test('Azure DevOps ignores projects that do not expose Git repositories', async 
       sendJson(response, 200, { value: [
         { id: '11111111-1111-4111-8111-111111111111', name: 'Platform', state: 'wellFormed' },
         { id: '22222222-2222-4222-8222-222222222222', name: 'AzureContainerAPps', state: 'wellFormed' },
+        { id: '44444444-4444-4444-8444-444444444444', name: 'Restricted', state: 'wellFormed' },
       ] })
       return
     }
@@ -444,6 +579,10 @@ test('Azure DevOps ignores projects that do not expose Git repositories', async 
     }
     if (url.pathname === '/test-org/AzureContainerAPps/_apis/git/repositories') {
       sendJson(response, 404, { message: 'Project does not have any Git repositories.' })
+      return
+    }
+    if (url.pathname === '/test-org/Restricted/_apis/git/repositories') {
+      sendJson(response, 403, { message: 'Forbidden' })
       return
     }
     if (url.pathname === '/test-org/11111111-1111-4111-8111-111111111111/_apis/git/repositories/33333333-3333-4333-8333-333333333333/pullrequests') {
@@ -473,7 +612,8 @@ test('Azure DevOps ignores projects that do not expose Git repositories', async 
   assert.equal(azureDataResponse.status, 200)
   const azureData = await azureDataResponse.json()
   assert.equal(azureData.totalRepositoryCount, 1)
-  assert.deepEqual(azureData.unavailable, [])
+  assert.equal(azureData.unavailable.length, 1)
+  assert.match(azureData.unavailable[0], /Restricted \(HTTP 403\).*Code \(Read\).*access to this project/i)
 })
 
 after(async () => {

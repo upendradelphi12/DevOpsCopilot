@@ -1,0 +1,5 @@
+.account-dialog{display:flex;flex-direction:column;max-height:calc(100dvh - 36px)}
+.account-dialog>header,.account-dialog>footer{flex:0 0 auto}
+.account-dialog>.agent-panel,.account-dialog>.iam-panel,.account-dialog>.profile-details,.account-dialog>.settings-list{min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.account-dialog>.agent-panel{width:100%}
+@media(max-height:700px){.account-dialog-backdrop{align-items:start;padding-block:10px}.account-dialog{max-height:calc(100dvh - 20px)}.account-dialog>header{padding-block:12px}}
