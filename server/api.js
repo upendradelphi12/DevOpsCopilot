@@ -14,9 +14,11 @@ const sessionCookie = 'devsecops_session'
 const sessionLifetime = 8 * 60 * 60 * 1000
 const resetLifetime = 10 * 60 * 1000
 const resetCooldown = 60 * 1000
+const entraStateLifetime = 10 * 60 * 1000
 const maxResetAttempts = 5
 const sessions = new Map()
 const resetRequestWindows = new Map()
+const entraLoginAttempts = new Map()
 const apiVersion = '2022-11-28'
 const scrypt = promisify(crypto.scrypt)
 const databasePath = process.env.DATABASE_PATH || fileURLToPath(new URL('../data/accounts.sqlite', import.meta.url))
@@ -82,6 +84,9 @@ database.exec(`
 const userInfoColumns = new Set(database.prepare('PRAGMA table_info(users)').all().map((column) => column.name))
 if (!userInfoColumns.has('groups')) database.exec(`ALTER TABLE users ADD COLUMN groups TEXT NOT NULL DEFAULT '["engineering"]'`)
 if (!userInfoColumns.has('role')) database.exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'reader'`)
+if (!userInfoColumns.has('entra_object_id')) database.exec(`ALTER TABLE users ADD COLUMN entra_object_id TEXT`)
+if (!userInfoColumns.has('entra_tenant_id')) database.exec(`ALTER TABLE users ADD COLUMN entra_tenant_id TEXT`)
+database.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_entra_object_id ON users(entra_object_id) WHERE entra_object_id IS NOT NULL`)
 
 const sessionCleanup = setInterval(() => {
   const now = Date.now()
@@ -90,6 +95,9 @@ const sessionCleanup = setInterval(() => {
   }
   for (const [key, window] of resetRequestWindows) {
     if (window.resetAt <= now) resetRequestWindows.delete(key)
+  }
+  for (const [state, attempt] of entraLoginAttempts) {
+    if (attempt.expiresAt <= now) entraLoginAttempts.delete(state)
   }
 }, 60 * 60 * 1000)
 sessionCleanup.unref()
@@ -115,12 +123,17 @@ function cookiesFrom(request) {
   }).filter(([key]) => key))
 }
 
+function appendCookie(response, cookie) {
+  const current = response.getHeader('Set-Cookie')
+  response.setHeader('Set-Cookie', current ? [...(Array.isArray(current) ? current : [current]), cookie] : cookie)
+}
+
 function setSessionCookie(response, id) {
-  response.setHeader('Set-Cookie', `${sessionCookie}=${encodeURIComponent(id)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.floor(sessionLifetime / 1000)}${isProduction ? '; Secure' : ''}`)
+  appendCookie(response, `${sessionCookie}=${encodeURIComponent(id)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.floor(sessionLifetime / 1000)}${isProduction ? '; Secure' : ''}`)
 }
 
 function clearSessionCookie(response) {
-  response.setHeader('Set-Cookie', `${sessionCookie}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${isProduction ? '; Secure' : ''}`)
+  appendCookie(response, `${sessionCookie}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${isProduction ? '; Secure' : ''}`)
 }
 
 function getSession(request) {
@@ -200,7 +213,7 @@ function loadProviderCredentials(accountId) {
   return credentials
 }
 
-function createAccountSession(response, user, status = 200) {
+function createAccountSession(response, user, status = 200, redirectTo = '') {
   const id = crypto.randomBytes(32).toString('base64url')
   const credentials = loadProviderCredentials(user.id)
   const session = { user: publicAccount(user), accountId: user.id, expiresAt: Date.now() + sessionLifetime }
@@ -213,7 +226,12 @@ function createAccountSession(response, user, status = 200) {
   if (credentials.sonarCloud) session.sonarCloud = credentials.sonarCloud
   sessions.set(id, session)
   setSessionCookie(response, id)
-  sendJson(response, status, { user: publicAccount(user) })
+  if (redirectTo) {
+    response.writeHead(302, { Location: redirectTo, 'Cache-Control': 'no-store' })
+    response.end()
+  } else {
+    sendJson(response, status, { user: publicAccount(user) })
+  }
 }
 
 async function passwordHash(password, salt) {
@@ -650,6 +668,54 @@ async function syncAzureData(token, organization, signal) {
     unavailable: [...projectWarnings, pullRequestError].filter(Boolean),
     syncedAt: new Date().toISOString(),
   }
+}
+
+function getEntraIdentity(request) {
+  const principal = request.headers['x-ms-client-principal']
+  if (typeof principal !== 'string' || !principal) return null
+  try {
+    const decoded = JSON.parse(Buffer.from(principal, 'base64').toString('utf8'))
+    const claims = Array.isArray(decoded.claims) ? decoded.claims : []
+    const claim = (type) => claims.find((item) => item.typ === type || item.typ?.endsWith(`/${type}`))?.val
+    const objectId = claim('objectidentifier') || claim('oid')
+    const tenantId = claim('tenantid') || claim('tid')
+    const email = claim('preferred_username') || claim('email') || claim('upn')
+    const name = claim('name') || email?.split('@')[0] || decoded.userDetails
+    if (!objectId || !tenantId) return null
+    return { objectId, tenantId, email: typeof email === 'string' ? email.trim().toLowerCase() : '', name: typeof name === 'string' ? name.trim() : 'Entra user' }
+  } catch {
+    return null
+  }
+}
+
+async function getOrProvisionEntraUser(identity) {
+  let user = database.prepare('SELECT id, username, email, password_hash, password_salt, groups, role, created_at FROM users WHERE entra_object_id = ?').get(identity.objectId)
+  if (!user) {
+    const email = identity.email
+    if (email) user = database.prepare('SELECT id, username, email, password_hash, password_salt, groups, role, created_at FROM users WHERE email = ? COLLATE NOCASE').get(email)
+  }
+  if (user) {
+    database.prepare('UPDATE users SET entra_object_id = ?, entra_tenant_id = ? WHERE id = ?').run(identity.objectId, identity.tenantId, user.id)
+    return database.prepare('SELECT id, username, email, password_hash, password_salt, groups, role, created_at FROM users WHERE id = ?').get(user.id)
+  }
+
+  const baseName = (identity.name || identity.email?.split('@')[0] || 'entra-user').normalize('NFKC').replace(/[^A-Za-z0-9._-]/g, '.').replace(/\.+/g, '.').replace(/^\.|\.$/g, '').slice(0, 32)
+  let username = baseName || 'entra-user'
+  let suffix = 1
+  while (database.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE').get(username)) {
+    username = `${(baseName || 'entra-user').slice(0, 27)}-${suffix++}`
+  }
+  const email = identity.email || `${identity.objectId}@entra.local`
+  if (database.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE').get(email)) {
+    throw new Error('An existing account uses this Entra email address.')
+  }
+  const salt = crypto.randomBytes(16).toString('hex')
+  const hash = await passwordHash(crypto.randomBytes(32).toString('base64url'), salt)
+  const id = crypto.randomUUID()
+  database.prepare(`INSERT INTO users (id, username, email, password_hash, password_salt, groups, role, created_at, entra_object_id, entra_tenant_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, username, email, hash, salt, JSON.stringify(['engineering']), 'reader', Date.now(), identity.objectId, identity.tenantId)
+  return database.prepare('SELECT id, username, email, password_hash, password_salt, groups, role, created_at FROM users WHERE id = ?').get(id)
 }
 
 const server = http.createServer(async (request, response) => {
@@ -1261,7 +1327,7 @@ const server = http.createServer(async (request, response) => {
     const repositoryId = typeof input.repositoryId === 'string' ? input.repositoryId : ''
     const pullRequestId = Number(input.pullRequestId)
     const vote = input.decision === 'Approved' ? 10 : input.decision === 'Changes requested' ? -10 : null
-    if (!/^[\da-f-]{36}$/i.test(projectId) || !/^[\da-f-]{36}$/i.test(repositoryId) || !Number.isSafeInteger(pullRequestId) || pullRequestId < 1 || vote === null) {
+    if (!/^[\da-f-]{36}$/i.test(projectId) || !/^[\da-f-]{36}$/i.test(repositoryId) || !Number.isSafeInteger(pullRequestId) || vote === null) {
       sendJson(response, 400, { error: 'Invalid Azure DevOps pull request review details.' })
       return
     }
@@ -1298,14 +1364,34 @@ const server = http.createServer(async (request, response) => {
   }
 
   if (request.method === 'GET' && url.pathname === '/api/session') {
-    const session = getSession(request)
+    let session = getSession(request)
     if (!session) {
-      clearSessionCookie(response)
-      sendJson(response, 200, { user: null })
-      return
+      const identity = getEntraIdentity(request)
+      if (identity) {
+        try {
+          const user = await getOrProvisionEntraUser(identity)
+          const id = crypto.randomBytes(32).toString('base64url')
+          const credentials = loadProviderCredentials(user.id)
+          session = { user: publicAccount(user), accountId: user.id, expiresAt: Date.now() + sessionLifetime }
+          if (credentials.github) {
+            session.token = credentials.github.token
+            session.githubUser = credentials.github.profile
+          }
+          if (credentials.azureDevOps) session.azureDevOps = credentials.azureDevOps
+          if (credentials.azureResourceManager) session.azureResourceManager = credentials.azureResourceManager
+          if (credentials.sonarCloud) session.sonarCloud = credentials.sonarCloud
+          sessions.set(id, session)
+          setSessionCookie(response, id)
+        } catch {
+          clearSessionCookie(response)
+          sendJson(response, 200, { user: null })
+          return
+        }
+      }
     }
     sendJson(response, 200, {
       user: session.user,
+      authProvider: session.entraIdentity ? 'entra' : 'local',
       githubConnected: Boolean(session.token),
       azureConnected: Boolean(session.azureDevOps),
       azureOrganization: session.azureDevOps?.organization || null,
@@ -1412,6 +1498,129 @@ const server = http.createServer(async (request, response) => {
     } catch (error) {
       if (scanSignal.aborted) return
       sendJson(response, 502, { error: error instanceof Error && error.name === 'TimeoutError' ? 'GitHub took too long to return repository data.' : 'Could not load live data from GitHub.' })
+    }
+    return
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/auth/entra/start') {
+    const tenantId = process.env.ENTRA_TENANT_ID || ''
+    const clientId = process.env.ENTRA_CLIENT_ID || ''
+    const clientSecret = process.env.ENTRA_CLIENT_SECRET || ''
+    const frontend = process.env.APP_ORIGIN || `http://127.0.0.1:${process.env.VITE_PORT || 5173}`
+    const frontendWithError = (message) => {
+      const target = new URL(frontend)
+      target.searchParams.set('entra_error', message)
+      return target.toString()
+    }
+    if (!/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(tenantId) || !clientId || !clientSecret) {
+      response.writeHead(302, { Location: frontendWithError('Configure ENTRA_TENANT_ID, ENTRA_CLIENT_ID, and ENTRA_CLIENT_SECRET in .env to enable Microsoft sign-in.'), 'Cache-Control': 'no-store' })
+      response.end()
+      return
+    }
+
+    const state = crypto.randomBytes(32).toString('base64url')
+    const verifier = crypto.randomBytes(32).toString('base64url')
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url')
+    const redirectUri = process.env.ENTRA_REDIRECT_URI || `http://127.0.0.1:${port}/api/auth/entra/callback`
+    entraLoginAttempts.set(state, { verifier, expiresAt: Date.now() + entraStateLifetime })
+    appendCookie(response, `devsecops_entra_state=${state}; HttpOnly; SameSite=Lax; Path=/api/auth/entra; Max-Age=${Math.floor(entraStateLifetime / 1000)}${isProduction ? '; Secure' : ''}`)
+
+    const authorizeUrl = new URL(`https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/authorize`)
+    authorizeUrl.search = new URLSearchParams({
+      client_id: clientId,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      response_mode: 'query',
+      scope: 'openid profile email https://graph.microsoft.com/User.Read',
+      state,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+    }).toString()
+    response.writeHead(302, { Location: authorizeUrl.toString(), 'Cache-Control': 'no-store' })
+    response.end()
+    return
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/auth/entra/callback') {
+    const frontend = process.env.APP_ORIGIN || `http://127.0.0.1:${process.env.VITE_PORT || 5173}`
+    const frontendWithError = (message) => {
+      const target = new URL(frontend)
+      target.searchParams.set('entra_error', message)
+      return target.toString()
+    }
+    const state = url.searchParams.get('state') || ''
+    const attempt = entraLoginAttempts.get(state)
+    const stateCookie = cookiesFrom(request).devsecops_entra_state
+    const clearStateCookie = () => appendCookie(response, `devsecops_entra_state=; HttpOnly; SameSite=Lax; Path=/api/auth/entra; Max-Age=0${isProduction ? '; Secure' : ''}`)
+    if (!state || stateCookie !== state || !attempt || attempt.expiresAt <= Date.now()) {
+      if (state) entraLoginAttempts.delete(state)
+      clearStateCookie()
+      response.writeHead(302, { Location: frontendWithError('Microsoft sign-in expired or could not be verified. Please try again.'), 'Cache-Control': 'no-store' })
+      response.end()
+      return
+    }
+    entraLoginAttempts.delete(state)
+    clearStateCookie()
+    if (url.searchParams.has('error')) {
+      response.writeHead(302, { Location: frontendWithError('Microsoft sign-in was cancelled or rejected.'), 'Cache-Control': 'no-store' })
+      response.end()
+      return
+    }
+
+    try {
+      const tenantId = process.env.ENTRA_TENANT_ID || ''
+      const clientId = process.env.ENTRA_CLIENT_ID || ''
+      const clientSecret = process.env.ENTRA_CLIENT_SECRET || ''
+      const redirectUri = process.env.ENTRA_REDIRECT_URI || `http://127.0.0.1:${port}/api/auth/entra/callback`
+      const tokenResponse = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          grant_type: 'authorization_code',
+          code: url.searchParams.get('code') || '',
+          redirect_uri: redirectUri,
+          code_verifier: attempt.verifier,
+          scope: 'openid profile email https://graph.microsoft.com/User.Read',
+        }),
+        signal: AbortSignal.timeout(15000),
+      })
+      const tokens = await tokenResponse.json().catch(() => ({}))
+      if (!tokenResponse.ok || typeof tokens.access_token !== 'string') throw new Error('Microsoft token exchange failed.')
+
+      const profileResponse = await fetch('https://graph.microsoft.com/v1.0/me?$select=id,displayName,mail,userPrincipalName', {
+        headers: { Authorization: `Bearer ${tokens.access_token}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(15000),
+      })
+      const profile = await profileResponse.json().catch(() => ({}))
+      if (!profileResponse.ok || typeof profile.id !== 'string') throw new Error('Microsoft profile lookup failed.')
+
+      const user = await getOrProvisionEntraUser({
+        objectId: profile.id,
+        tenantId,
+        email: typeof profile.mail === 'string' ? profile.mail : typeof profile.userPrincipalName === 'string' ? profile.userPrincipalName : '',
+        name: typeof profile.displayName === 'string' ? profile.displayName : profile.userPrincipalName || 'Entra user',
+      })
+      createAccountSession(response, user, 200, frontend)
+    } catch {
+      response.writeHead(302, { Location: frontendWithError('Microsoft could not complete sign-in. Check the Entra app registration and try again.'), 'Cache-Control': 'no-store' })
+      response.end()
+    }
+    return
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/auth/entra') {
+    const identity = getEntraIdentity(request)
+    if (!identity) {
+      sendJson(response, 401, { error: 'Microsoft Entra sign-in is unavailable. Configure App Service Authentication.' })
+      return
+    }
+    try {
+      const user = await getOrProvisionEntraUser(identity)
+      createAccountSession(response, user)
+    } catch (error) {
+      sendJson(response, 409, { error: error instanceof Error ? error.message : 'Could not link this Microsoft Entra account.' })
     }
     return
   }

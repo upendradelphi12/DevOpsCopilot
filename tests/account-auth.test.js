@@ -232,6 +232,11 @@ function startApi() {
       AZURE_RESOURCE_MANAGER_API_BASE_URL: `http://127.0.0.1:${azureMockPort}`,
       GITHUB_API_BASE_URL: `http://127.0.0.1:${azureMockPort}`,
       PROVIDER_TOKEN_KEY_PATH: join(temporaryDirectory, 'provider-token.key'),
+      ENTRA_TENANT_ID: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      ENTRA_CLIENT_ID: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      ENTRA_CLIENT_SECRET: 'synthetic-entra-client-secret',
+      ENTRA_REDIRECT_URI: `http://127.0.0.1:${apiPort}/api/auth/entra/callback`,
+      APP_ORIGIN: 'http://127.0.0.1:5173',
     },
   })
 }
@@ -279,6 +284,23 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   await new Promise((resolve, reject) => portProbe.close((error) => error ? reject(error) : resolve()))
   startApi()
   await waitForApi()
+
+  const entraStart = await fetch(`http://127.0.0.1:${apiPort}/api/auth/entra/start`, { redirect: 'manual' })
+  assert.equal(entraStart.status, 302)
+  const authorizeUrl = new URL(entraStart.headers.get('location'))
+  assert.equal(authorizeUrl.origin, 'https://login.microsoftonline.com')
+  assert.equal(authorizeUrl.pathname, '/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/oauth2/v2.0/authorize')
+  assert.equal(authorizeUrl.searchParams.get('code_challenge_method'), 'S256')
+  assert.match(authorizeUrl.searchParams.get('code_challenge'), /^[A-Za-z0-9_-]+$/)
+  const entraState = authorizeUrl.searchParams.get('state')
+  const entraStateCookie = entraStart.headers.get('set-cookie').match(/devsecops_entra_state=([^;]+)/)?.[1]
+  assert.equal(entraStateCookie, entraState)
+  const entraCancelled = await fetch(`http://127.0.0.1:${apiPort}/api/auth/entra/callback?error=access_denied&state=${encodeURIComponent(entraState)}`, {
+    headers: { Cookie: `devsecops_entra_state=${entraStateCookie}` },
+    redirect: 'manual',
+  })
+  assert.equal(entraCancelled.status, 302)
+  assert.match(entraCancelled.headers.get('location'), /entra_error=Microsoft\+sign-in\+was\+cancelled/)
 
   const account = { username: 'auth_test_user', email: 'auth-test@example.test', password: 'InitialPassword123!' }
   const signup = await post('/api/auth/signup', account)

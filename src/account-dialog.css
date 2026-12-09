@@ -3,3 +3,8 @@
 .account-dialog>.agent-panel,.account-dialog>.iam-panel,.account-dialog>.profile-details,.account-dialog>.settings-list{min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .account-dialog>.agent-panel{width:100%}
 @media(max-height:700px){.account-dialog-backdrop{align-items:start;padding-block:10px}.account-dialog{max-height:calc(100dvh - 20px)}.account-dialog>header{padding-block:12px}}
+.auth-divider{display:flex;align-items:center;gap:10px;margin:14px 0 10px;color:#8d998f;font-size:9px;font-weight:700;letter-spacing:.8px}
+.auth-divider span{height:1px;flex:1;background:#dde3dc}
+.provider-button.entra-button{width:100%;height:42px;display:flex;align-items:center;justify-content:center;gap:10px;border:1px solid #d7ddd7;border-radius:4px;background:#fff;color:#28372f;font-size:12px;font-weight:650;cursor:pointer}
+.provider-button.entra-button:hover{background:#f6f8f5;border-color:#bcc8be}
+.provider-button.entra-button svg{width:18px;height:18px}

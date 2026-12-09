@@ -195,7 +195,16 @@ function AuthScreen({ onAccountLogin }: { onAccountLogin: (name: string) => void
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [forgotOpen, setForgotOpen] = useState(false)
-  const [accountError, setAccountError] = useState('')
+  const [accountError, setAccountError] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    const entraError = params.get('entra_error')
+    if (entraError) {
+      params.delete('entra_error')
+      const query = params.toString()
+      window.history.replaceState({}, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`)
+    }
+    return entraError || ''
+  })
   const [accountBusy, setAccountBusy] = useState(false)
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -262,6 +271,13 @@ function AuthScreen({ onAccountLogin }: { onAccountLogin: (name: string) => void
             {mode === 'login' && <button className="forgot-link" type="button" onClick={() => { setForgotOpen(true); setAccountError('') }}>Forgot password?</button>}
             <button className="submit-button" type="submit" disabled={accountBusy}>{accountBusy ? 'Please wait…' : mode === 'login' ? 'Sign in' : 'Create account'} <ArrowRight size={17} /></button>
           </form>
+          {mode === 'login' && <>
+            <div className="auth-divider"><span />OR<span /></div>
+            <button className="provider-button entra-button" type="button" onClick={() => { window.location.assign(import.meta.env.DEV ? '/api/auth/entra/start' : '/.auth/login/aad?post_login_redirect_uri=/') }}>
+              <svg aria-hidden="true" viewBox="0 0 21 21"><rect x="1" y="1" width="9" height="9" fill="#f25022"/><rect x="11" y="1" width="9" height="9" fill="#7fba00"/><rect x="1" y="11" width="9" height="9" fill="#00a4ef"/><rect x="11" y="11" width="9" height="9" fill="#ffb900"/></svg>
+              Sign in with Microsoft
+            </button>
+          </>}
           <p className="auth-notice"><LockKeyhole size={13} /> Sign in with an account you have registered.</p>
         </div>}
         <div className="auth-legal">By continuing, you agree to our <button>Terms</button> and <button>Privacy Policy</button>.</div>
