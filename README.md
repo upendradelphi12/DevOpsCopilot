@@ -44,6 +44,12 @@ For Azure App Service, build and push the image with `az acr build --registry <r
 
 The configured Azure deployment targets are the `devopscopilotacr` registry (`devopscopilotacr-dvfgdkabhecca6gu.azurecr.io`) and the `devopscopilot` App Service in resource group `az-copilotAgent`. Use these targets for subsequent container builds and deployments unless the deployment owner selects a different environment.
 
+### GitHub Actions deployment
+
+The workflow at `.github/workflows/deploy-azure-app-service.yml` runs lint and the production app build, then builds an image in ACR for each push to `main` and deploys the commit-SHA tag to `devopscopilot`. It also supports manual runs from the GitHub Actions tab. Authentication uses GitHub OIDC; no Azure client secret or publish profile is stored in GitHub.
+
+The workflow uses the non-secret Entra application, tenant, and subscription IDs declared in its `env` section; it does not need Azure client-ID secrets or a publish profile. Its dedicated Entra application has a federated credential with issuer `https://token.actions.githubusercontent.com`, subject `repo:upendradelphi12/DevOpsCopilot:ref:refs/heads/main`, and audience `api://AzureADTokenExchange`. Grant that service principal `AcrPush` and `Container Registry Tasks Contributor` at the ACR scope, and `Website Contributor` at the `devopscopilot` App Service scope. The App Service's separate managed identity retains `AcrPull` for runtime image pulls.
+
 ## GitHub token permissions
 
 Prefer a fine-grained personal access token restricted to the repositories you want to monitor. Grant repository metadata read access and these repository permissions as needed:
