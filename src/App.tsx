@@ -264,9 +264,9 @@ function AuthScreen({ onAccountLogin }: { onAccountLogin: (name: string) => void
           <h2>{mode === 'login' ? 'Sign in to your workspace' : 'Create your account'}</h2>
           <p className="form-description">{mode === 'login' ? 'Enter your username or email and password to continue.' : 'Choose a username, password, and recovery email.'}</p>
           <form onSubmit={submit}>
-            <label>{mode === 'login' ? 'Username or email' : 'Username'}<input required type="text" autoComplete="username" minLength={mode === 'signup' ? 3 : undefined} maxLength={mode === 'signup' ? 32 : 254} value={username} onChange={(event) => setUsername(event.target.value)} placeholder={mode === 'login' ? 'jordan.lee or you@company.com' : 'jordan.lee'} /></label>
+            <label>{mode === 'login' ? 'Username or email' : 'Username'}<input required type="text" autoComplete="username" minLength={mode === 'signup' ? 3 : undefined} maxLength={mode === 'signup' ? 32 : 254} value={username} onChange={(event) => setUsername(event.target.value)} /></label>
             {mode === 'signup' && <label>Recovery email<input required type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@company.com" /></label>}
-            <label>Password<input required type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={8} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} placeholder={mode === 'login' ? 'Enter your password' : 'At least 8 characters'} /></label>
+            <label>Password<input required type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={8} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} /></label>
             {accountError && <span className="pat-error" role="alert">{accountError}</span>}
             {mode === 'login' && <button className="forgot-link" type="button" onClick={() => { setForgotOpen(true); setAccountError('') }}>Forgot password?</button>}
             <button className="submit-button" type="submit" disabled={accountBusy}>{accountBusy ? 'Please wait…' : mode === 'login' ? 'Sign in' : 'Create account'} <ArrowRight size={17} /></button>
@@ -1287,7 +1287,7 @@ ${sonarCloudConnected ? `    - task: SonarCloudAnalyze@3
       </div>
     </div>
   )
-})}</div>{!iamLoading && iamUsers.length === 0 && <div className="empty-state">No users found.</div>}</div> : accountPanel === 'AI Agent' ? <div className="agent-panel"><div className="agent-header"><div><span className="panel-kicker">AI AGENT</span><strong>Deployment workflow generator</strong></div></div>
+})}</div>{!iamLoading && iamUsers.length === 0 && <div className="empty-state">No users found.</div>}</div> : accountPanel === 'AI Agent' ? <div className="agent-panel"><div className="agent-header"><div><span className="panel-kicker">AI AGENT</span><strong>Deployment workflow generator</strong><a className="outline-button small-outline" href="https://copilotstudio.preview.microsoft.com/environments/21b3e4d4-ecd6-ee94-9c57-01e57edbb010/agents/e0904bdb-8c90-4378-93f0-c5083e97e110?shareRef=8af792c4fd5647c3bfa7005410c1i75p" target="_blank" rel="noopener noreferrer">Open in Copilot Studio <ArrowUpRight size={14} /></a></div></div>
 <div className="azure-resource-connection">
   <div className="azure-resource-toolbar">
     <div><strong>{azureResourceManagerConnected ? azureSubscriptionName : 'Azure subscription'}</strong><small>{azureResourceManagerConnected ? `${azureResourceInventory?.resources.length ?? 0} live resources` : 'Connect a service principal to load live resources'}</small></div>
