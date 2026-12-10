@@ -1,4 +1,5 @@
 .sonarcloud-source{background:#465451;color:#d9ebe5}
+.source-link:has(.sonarcloud-source),.sonar-summary-panel,.account-dialog-backdrop:has(.sonarcloud-dialog){display:none!important}
 .sonar-summary-panel{display:grid;gap:14px;margin-bottom:16px;padding:16px}
 .sonar-summary-actions{display:flex;align-items:center;gap:12px}
 .sonar-overview-gate,.sonar-quality-gate{display:flex;align-items:center;gap:10px}

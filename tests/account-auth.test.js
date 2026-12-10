@@ -157,7 +157,15 @@ function createAzureMock() {
       sendJson(response, 200, [{ id: 99, name: 'smoke-repo', full_name: 'connected-github/smoke-repo', owner: { login: 'connected-github' }, html_url: 'https://github.com/connected-github/smoke-repo', private: true, language: 'TypeScript', updated_at: '2026-11-03T08:00:00Z', default_branch: 'main', archived: false }])
       return
     }
-    if (/^\/repos\/connected-github\/smoke-repo\/(code-scanning|dependabot|secret-scanning)\/alerts$/.test(url.pathname)) {
+    if (url.pathname === '/repos/connected-github/smoke-repo/actions/runs') {
+      sendJson(response, 200, { total_count: 1, workflow_runs: [{ id: 713, name: 'CodeQIL Analysis', path: '.github/workflows/codeqil.yml', status: 'completed', conclusion: 'success', head_branch: 'main', head_sha: 'abcdef0123456789', html_url: 'https://github.com/connected-github/smoke-repo/actions/runs/713', updated_at: '2026-11-04T12:00:00Z' }] })
+      return
+    }
+    if (url.pathname === '/repos/connected-github/smoke-repo/code-scanning/alerts') {
+      sendJson(response, 200, [{ number: 42, html_url: 'https://github.com/connected-github/smoke-repo/security/code-scanning/42', created_at: '2026-11-04T11:00:00Z', tool: { name: 'CodeQL' }, rule: { id: 'js/sql-injection', description: 'SQL injection risk', security_severity_level: 'high' }, most_recent_instance: { message: { text: 'User input reaches a SQL query.' }, location: { path: 'src/db.ts', start_line: 18 } } }])
+      return
+    }
+    if (/^\/repos\/connected-github\/smoke-repo\/(dependabot|secret-scanning)\/alerts$/.test(url.pathname)) {
       sendJson(response, 200, [])
       return
     }
@@ -322,6 +330,8 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   assert.equal(providerOnlyAttempt.headers.get('set-cookie'), null)
   const providerDataWithoutAccount = await fetch(`http://127.0.0.1:${apiPort}/api/github/data`)
   assert.equal(providerDataWithoutAccount.status, 401)
+  const codeQualityWithoutAccount = await fetch(`http://127.0.0.1:${apiPort}/api/github/code-quality`)
+  assert.equal(codeQualityWithoutAccount.status, 401)
   const correctPassword = await post('/api/auth/login', { username: account.username, password: account.password })
   assert.equal(correctPassword.status, 200)
   const emailLogin = await post('/api/auth/login', { identifier: account.email.toUpperCase(), password: account.password })
@@ -373,7 +383,7 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   assert.equal(azureConnect.status, 200)
   assert.equal((await azureConnect.json()).organization, 'test-org')
   const combinedSession = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: sessionCookie } })
-  assert.deepEqual(await combinedSession.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: false, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
+  assert.deepEqual(await combinedSession.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, authProvider: 'local', githubConnected: false, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
   const azureDataResponse = await fetch(`http://127.0.0.1:${apiPort}/api/azure/data`, { headers: { Cookie: sessionCookie } })
   assert.equal(azureDataResponse.status, 200)
   const azureData = await azureDataResponse.json()
@@ -389,12 +399,19 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   assert.equal(githubConnect.status, 200)
   assert.equal((await githubConnect.json()).githubUser.login, 'connected-github')
   const bothProvidersSession = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: sessionCookie } })
-  assert.deepEqual(await bothProvidersSession.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: true, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
+  assert.deepEqual(await bothProvidersSession.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, authProvider: 'local', githubConnected: true, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
   const githubDataResponse = await fetch(`http://127.0.0.1:${apiPort}/api/github/data`, { headers: { Cookie: sessionCookie } })
   assert.equal(githubDataResponse.status, 200)
   const githubData = await githubDataResponse.json()
   assert.equal(githubData.repos[0].name, 'smoke-repo')
   assert.equal(githubData.pullRequests[0].title, 'Persist GitHub connection')
+  const codeQualityResponse = await fetch(`http://127.0.0.1:${apiPort}/api/github/code-quality`, { headers: { Cookie: sessionCookie } })
+  assert.equal(codeQualityResponse.status, 200)
+  const codeQuality = await codeQualityResponse.json()
+  assert.equal(codeQuality.workflowRuns[0].workflow, 'CodeQIL Analysis')
+  assert.equal(codeQuality.workflowRuns[0].conclusion, 'success')
+  assert.equal(codeQuality.alerts[0].rule, 'SQL injection risk')
+  assert.equal(codeQuality.alerts[0].path, 'src/db.ts')
 
   const resetRequest = await post('/api/auth/password-reset/request', { email: account.email })
   assert.equal(resetRequest.status, 200)
@@ -419,7 +436,7 @@ test('accounts, email PIN reset, Azure DevOps PAT data, votes, and SQLite persis
   assert.equal(persistedLogin.status, 200)
   const persistedCookie = persistedLogin.headers.get('set-cookie').split(';')[0]
   const restoredProviders = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: persistedCookie } })
-  assert.deepEqual(await restoredProviders.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, githubConnected: true, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
+  assert.deepEqual(await restoredProviders.json(), { user: { id: loggedInSession.user.id, username: account.username, name: account.username, login: account.username }, authProvider: 'local', githubConnected: true, azureConnected: true, azureOrganization: 'test-org', sonarCloudConnected: true, sonarCloudOrganization: 'demo-org', sonarCloudProjectKey: 'demo-org_demo-project', sonarCloudProjectName: 'Demo Project', azureResourceManagerConnected: true, azureSubscriptionName: 'Production Azure' })
   const restoredSonarResponse = await fetch(`http://127.0.0.1:${apiPort}/api/sonarcloud/data`, { headers: { Cookie: persistedCookie } })
   assert.equal((await restoredSonarResponse.json()).measures.codeSmells, 17)
   const restoredInventoryResponse = await fetch(`http://127.0.0.1:${apiPort}/api/azure-resources/data`, { headers: { Cookie: persistedCookie } })
@@ -470,6 +487,7 @@ test('login continues when a saved provider credential cannot be decrypted', asy
   const restoredCookie = restoredLogin.headers.get('set-cookie').split(';')[0]
   const restoredSession = await fetch(`http://127.0.0.1:${apiPort}/api/session`, { headers: { Cookie: restoredCookie } })
   assert.deepEqual(await restoredSession.json(), {
+    authProvider: 'local',
     user: { id: (await (await post('/api/auth/login', { username: account.username, password: account.password })).json()).user.id, username: account.username, name: account.username, login: account.username },
     githubConnected: false,
     azureConnected: true,

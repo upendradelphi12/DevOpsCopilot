@@ -596,6 +596,65 @@ async function syncGitHubData(token, signal) {
   }
 }
 
+async function syncGitHubCodeQuality(token, signal) {
+  const listed = await listRepositories(token, signal)
+  if (listed.error) return listed
+
+  const scannedRepos = listed.repositories.filter((repo) => !repo.archived).slice(0, 25)
+  const results = await mapWithLimit(scannedRepos, 5, async (repo) => {
+    const owner = encodeURIComponent(repo.owner.login)
+    const name = encodeURIComponent(repo.name)
+    const base = `/repos/${owner}/${name}`
+    const [runsResult, alertsResult] = await Promise.all([
+      githubRequest(token, `${base}/actions/runs?per_page=100`, { signal }),
+      githubRequest(token, `${base}/code-scanning/alerts?state=open&per_page=100`, { signal }),
+    ])
+    const unavailable = []
+    if ([401, 403].includes(runsResult.response.status)) unavailable.push('Actions read access')
+    if ([401, 403].includes(alertsResult.response.status)) unavailable.push('code-scanning alerts read access')
+    if (!runsResult.response.ok && ![401, 403, 404].includes(runsResult.response.status)) unavailable.push(`workflow runs for ${repo.full_name} (HTTP ${runsResult.response.status})`)
+    if (!alertsResult.response.ok && ![401, 403, 404].includes(alertsResult.response.status)) unavailable.push(`code-scanning alerts for ${repo.full_name} (HTTP ${alertsResult.response.status})`)
+
+    const workflowRuns = (runsResult.response.ok && Array.isArray(runsResult.body?.workflow_runs) ? runsResult.body.workflow_runs : [])
+      .filter((run) => /code\s*q(?:l|il)|code.?quality/i.test(`${run.name || ''} ${run.path || ''}`))
+      .map((run) => ({
+        id: run.id,
+        repo: repo.full_name,
+        workflow: run.name || 'CodeQL',
+        status: run.status || 'unknown',
+        conclusion: run.conclusion || null,
+        branch: run.head_branch || '',
+        commit: String(run.head_sha || '').slice(0, 7),
+        url: run.html_url || repo.html_url,
+        updatedAt: run.updated_at || run.created_at || new Date().toISOString(),
+      }))
+
+    const alerts = (alertsResult.response.ok && Array.isArray(alertsResult.body) ? alertsResult.body : []).map((alert) => ({
+      id: alert.number,
+      repo: repo.full_name,
+      tool: alert.tool?.name || 'Code scanning',
+      rule: alert.rule?.description || alert.rule?.id || 'Code scanning alert',
+      severity: alert.rule?.security_severity_level || alert.rule?.severity || 'low',
+      message: alert.most_recent_instance?.message?.text || alert.rule?.description || 'No alert description provided.',
+      path: alert.most_recent_instance?.location?.path || 'Unknown file',
+      line: alert.most_recent_instance?.location?.start_line || null,
+      url: alert.html_url || repo.html_url,
+      createdAt: alert.created_at || '',
+    }))
+
+    return { workflowRuns, alerts, unavailable }
+  })
+
+  return {
+    workflowRuns: results.flatMap((result) => result.workflowRuns).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+    alerts: results.flatMap((result) => result.alerts),
+    scannedRepositoryCount: scannedRepos.length,
+    totalRepositoryCount: listed.repositories.length,
+    unavailable: [...new Set(results.flatMap((result) => result.unavailable))],
+    syncedAt: new Date().toISOString(),
+  }
+}
+
 async function syncAzureData(token, organization, signal) {
   const projectsResult = await azureRequest(token, organization, '/_apis/projects?$top=1000&api-version=7.1', { signal })
   if (projectsResult.response.status === 401 || projectsResult.response.status === 203) {
@@ -1544,6 +1603,31 @@ const server = http.createServer(async (request, response) => {
     } catch (error) {
       if (scanSignal.aborted) return
       sendJson(response, 502, { error: error instanceof Error && error.name === 'TimeoutError' ? 'GitHub took too long to return repository data.' : 'Could not load live data from GitHub.' })
+    }
+    return
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/github/code-quality') {
+    const session = getSession(request)
+    if (!session?.token) {
+      sendJson(response, 401, { error: 'Connect GitHub before loading CodeQL results.' })
+      return
+    }
+    const scanSignal = scanSignalFor(response)
+    try {
+      const data = await syncGitHubCodeQuality(session.token, scanSignal)
+      if (data.error) {
+        if (data.status === 401) {
+          sessions.delete(cookiesFrom(request)[sessionCookie])
+          clearSessionCookie(response)
+        }
+        sendJson(response, data.status, { error: data.error })
+        return
+      }
+      sendJson(response, 200, data)
+    } catch (error) {
+      if (scanSignal.aborted) return
+      sendJson(response, 502, { error: error instanceof Error && error.name === 'TimeoutError' ? 'GitHub took too long to return CodeQL results.' : 'Could not load CodeQL results from GitHub.' })
     }
     return
   }
