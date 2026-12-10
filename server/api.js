@@ -535,6 +535,7 @@ async function collectRepoData(token, repo, signal) {
       id: pullRequest.id,
       number: pullRequest.number,
       title: pullRequest.title,
+      description: pullRequest.body || '',
       repo: repo.full_name,
       htmlUrl: pullRequest.html_url,
       author: pullRequest.user?.login || 'Unknown',
@@ -542,6 +543,7 @@ async function collectRepoData(token, repo, signal) {
       branch: pullRequest.head?.ref || '',
       createdAt: pullRequest.created_at,
       draft: Boolean(pullRequest.draft),
+      isBot: pullRequest.user?.type === 'Bot' || /\[bot\]$/i.test(pullRequest.user?.login || ''),
     }))
     : []
 
@@ -698,6 +700,7 @@ async function syncAzureData(token, organization, signal) {
         id: pullRequest.pullRequestId,
         number: pullRequest.pullRequestId,
         title: pullRequest.title,
+        description: pullRequest.description || '',
         repo: repository.name,
         repositoryId: repository.id,
         project: repository.projectName,
@@ -709,6 +712,7 @@ async function syncAzureData(token, organization, signal) {
         createdAt: pullRequest.creationDate,
         status: pullRequest.status,
         isDraft: Boolean(pullRequest.isDraft),
+        isBot: Boolean(pullRequest.createdBy?.isContainer) || /\[bot\]|\b(bot|build service|automation)\b/i.test(pullRequest.createdBy?.displayName || ''),
       })),
     }
   })

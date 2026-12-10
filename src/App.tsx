@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   Activity, AlertTriangle, ArrowDown, ArrowRight, ArrowUpRight, Bell,
-  Bot, Check, ChevronDown, ChevronRight, CircleHelp, Clock3, Cloud, Code2, Download, KeyRound, Mail, Mic, MicOff,
+  Check, ChevronDown, ChevronRight, CircleHelp, Clock3, Cloud, Code2, Download, KeyRound, Mail,
   GitBranch, GitPullRequest, LayoutDashboard, LockKeyhole, LogOut,
-  Menu, Search, Send, Settings, ShieldAlert, ShieldCheck, SlidersHorizontal, UserRound, X, XCircle,
+  Menu, Search, Settings, ShieldAlert, ShieldCheck, SlidersHorizontal, UserRound, X, XCircle,
 } from 'lucide-react'
 import './App.css'
 import './live.css'
@@ -13,14 +13,14 @@ import './scan-controls.css'
 import './sonarcloud.css'
 import './code-quality.css'
 import './governance.css'
-import './agent-endpoint.css'
+import './pull-requests.css'
 
 type Section = 'Overview' | 'Repositories' | 'Findings' | 'Pull requests' | 'Code Quality' | 'Governance'
 type FindingSeverity = 'Critical' | 'High' | 'Medium' | 'Low'
 type ReviewState = 'Needs review' | 'Approved' | 'Changes requested'
 type LiveRepository = { id: number; name: string; fullName: string; owner: string; url: string; private: boolean; language: string; updatedAt: string; defaultBranch: string; archived: boolean; fork: boolean }
 type LiveFinding = { kind: string; repo: string; repoUrl: string; number?: number; created_at?: string; updated_at?: string; rule?: { description?: string; security_severity_level?: string; severity?: string }; security_advisory?: { summary?: string; severity?: string }; secret_type?: string; secret_type_display_name?: string; most_recent_instance?: { location?: { path?: string } }; manifest_path?: string }
-type LivePullRequest = { id: number; number: number; title: string; repo: string; htmlUrl: string; author: string; avatarUrl: string; branch: string; createdAt: string; draft: boolean }
+type LivePullRequest = { id: number; number: number; title: string; description: string; repo: string; htmlUrl: string; author: string; avatarUrl: string; branch: string; createdAt: string; draft: boolean; isBot: boolean }
 type GitHubData = { repos: LiveRepository[]; findings: LiveFinding[]; pullRequests: LivePullRequest[]; scannedRepositoryCount: number; totalRepositoryCount: number; unavailable: string[]; syncedAt: string }
 type CodeQualityRun = { id: number; repo: string; workflow: string; status: string; conclusion: string | null; branch: string; commit: string; url: string; updatedAt: string }
 type CodeQualityAlert = { id: number; repo: string; tool: string; rule: string; severity: string; message: string; path: string; line: number | null; url: string; createdAt: string }
@@ -30,7 +30,7 @@ type GovernanceRecommendation = { priority: 'High' | 'Medium' | 'Informational';
 type GovernanceSummary = { evidenceCount: number; attentionCount: number; notAssessedCount: number; openAlerts: number; pendingReviews: number; repositories: number; generatedAt: string }
 type SonarCloudData = { organization: string; projectKey: string; projectName: string; projectUrl: string; qualityGate: string; conditions: { metric: string; status: string; comparator?: string; errorThreshold?: string; actualValue?: string }[]; measures: { bugs: number; vulnerabilities: number; codeSmells: number; coverage: number | null; duplicatedLinesDensity: number | null; linesOfCode: number; reliabilityRating: string | null; securityRating: string | null; maintainabilityRating: string | null }; analyzedAt: string | null; syncedAt: string }
 type AzureLiveRepository = { id: string; name: string; fullName: string; owner: string; url: string; private: boolean; language: string; updatedAt: string; defaultBranch: string; archived: boolean; fork: boolean; provider: 'Azure DevOps'; project: string }
-type AzureLivePullRequest = { id: number; number: number; title: string; repo: string; repositoryId: string; project: string; projectId: string; organization: string; htmlUrl: string; author: string; branch: string; createdAt: string; status: string; isDraft: boolean }
+type AzureLivePullRequest = { id: number; number: number; title: string; description: string; repo: string; repositoryId: string; project: string; projectId: string; organization: string; htmlUrl: string; author: string; branch: string; createdAt: string; status: string; isDraft: boolean; isBot: boolean }
 type AzureData = { organization: string; projects: { id: string; name: string; state: string }[]; repos: AzureLiveRepository[]; pullRequests: AzureLivePullRequest[]; totalRepositoryCount: number; scannedRepositoryCount: number; unavailable: string[]; syncedAt: string }
 type AzureResource = { id: string; name: string; type: string; resourceGroup: string; location: string }
 type AzureResourceInventory = { subscription: { id: string; name: string }; resources: AzureResource[]; resourceGroups: string[]; syncedAt: string }
@@ -49,24 +49,9 @@ function azureDeploymentTarget(inventory: AzureResourceInventory) {
     ...(supportedResource && serviceType ? { deploymentServiceType: serviceType, serviceName: supportedResource.name } : {}),
   }
 }
-type PullRequestRow = typeof initialPullRequests[number] & { url?: string; pullNumber?: number; provider?: 'GitHub' | 'Azure DevOps'; projectId?: string; repositoryId?: string }
+type PullRequestRow = typeof initialPullRequests[number] & { description?: string; url?: string; pullNumber?: number; provider?: 'GitHub' | 'Azure DevOps'; projectId?: string; repositoryId?: string }
 type AppNotification = { id: string; title: string; detail: string; createdAt: string; read: boolean; level: 'success' | 'warning' }
 type IdentityUser = { id: string; username: string; email: string; groups: string[]; role: 'reader' | 'admin' }
-type AgentChatMessage = { id: number; role: 'assistant' | 'user'; text: string }
-type SpeechRecognitionResultLike = ArrayLike<{ transcript: string }> & { isFinal: boolean }
-type SpeechRecognitionEventLike = { resultIndex: number; results: ArrayLike<SpeechRecognitionResultLike> }
-type SpeechRecognitionLike = {
-  lang: string
-  interimResults: boolean
-  continuous: boolean
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null
-  onerror: ((event: { error: string }) => void) | null
-  onend: (() => void) | null
-  start: () => void
-  stop: () => void
-}
-type SpeechRecognitionConstructor = new () => SpeechRecognitionLike
-
 function readNotifications(): AppNotification[] {
   try {
     const stored = JSON.parse(localStorage.getItem('devsecops.notifications') || '[]') as AppNotification[]
@@ -114,6 +99,10 @@ function relativeTime(value?: string) {
   if (hours < 24) return `${hours} hr${hours === 1 ? '' : 's'} ago`
   const days = Math.floor(hours / 24)
   return `${days} day${days === 1 ? '' : 's'} ago`
+}
+
+function isAutomatedPullRequest(author: string, providerFlag = false) {
+  return providerFlag || /\[bot\]$|\b(bot|build service|automation)\b/i.test(author)
 }
 
 function formatLocalDate(value: Date) {
@@ -311,121 +300,18 @@ function AuthScreen({ onAccountLogin }: { onAccountLogin: (name: string) => void
   )
 }
 
-const agentEndpoint = 'https://copilotstudio.preview.microsoft.com/environments/21b3e4d4-ecd6-ee94-9c57-01e57edbb010/agents/e0904bdb-8c90-4378-93f0-c5083e97e110?shareRef=8af792c4fd5647c3bfa7005410c1i75p'
+const agentEndpoint = 'https://ai.azure.com/nextgen/agents/06465ab0-04c9-4c0a-9f9e-58189ddcf6e2/preview?version=9'
 
-function AgentChatPanel({ initialPrompt = '' }: { initialPrompt?: string }) {
-  const [draft, setDraft] = useState(initialPrompt)
-  const [messages, setMessages] = useState<AgentChatMessage[]>([{ id: 1, role: 'assistant', text: 'Hi! Describe the deployment workflow you want to create. You can type or use the microphone to dictate your prompt.' }])
-  const [isListening, setIsListening] = useState(false)
-  const [voiceError, setVoiceError] = useState('')
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
-  const messagesEndRef = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-  }, [messages])
-
-  useEffect(() => () => recognitionRef.current?.stop(), [])
-
-  function toggleVoiceInput() {
-    if (isListening) {
-      recognitionRef.current?.stop()
-      setIsListening(false)
-      return
-    }
-
-    const speechWindow = window as Window & { SpeechRecognition?: SpeechRecognitionConstructor; webkitSpeechRecognition?: SpeechRecognitionConstructor }
-    const SpeechRecognition = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition
-    if (!SpeechRecognition) {
-      setVoiceError('Speech input is not supported in this browser. You can type your prompt instead.')
-      return
-    }
-
-    setVoiceError('')
-    const recognition = new SpeechRecognition()
-    recognition.lang = navigator.language || 'en-US'
-    recognition.continuous = false
-    recognition.interimResults = false
-    recognition.onresult = (event) => {
-      const transcript = Array.from({ length: event.results.length - event.resultIndex }, (_, index) => event.results[event.resultIndex + index])
-        .filter((result) => result.isFinal)
-        .map((result) => result[0].transcript.trim())
-        .filter(Boolean)
-        .join(' ')
-      if (transcript) setDraft((current) => `${current}${current && !current.endsWith(' ') ? ' ' : ''}${transcript}`)
-    }
-    recognition.onerror = (event) => {
-      setIsListening(false)
-      setVoiceError(event.error === 'not-allowed' ? 'Microphone access was denied. Allow microphone access in your browser settings.' : 'Speech input could not start. Try again or type your prompt.')
-    }
-    recognition.onend = () => setIsListening(false)
-    recognitionRef.current = recognition
-    try {
-      recognition.start()
-      setIsListening(true)
-    } catch {
-      setIsListening(false)
-      setVoiceError('Speech input could not start. Try again or type your prompt.')
-    }
-  }
-
-  function submitPrompt(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const prompt = draft.trim()
-    if (!prompt) return
-    setMessages((current) => [...current, { id: Date.now(), role: 'user', text: prompt }])
-    setDraft('')
-  }
-
-  return <div className="agent-chat-panel">
-    <div className="agent-chat-toolbar">
-      <div className="agent-chat-identity"><span><Bot size={17} /></span><div><strong>Decop</strong><small>Text and voice prompts</small></div></div>
-      <a className="agent-open-link" href={agentEndpoint} target="_blank" rel="noopener noreferrer" title="Open the configured Copilot Studio agent">Open agent <ArrowUpRight size={14} /></a>
-    </div>
-    <div className="agent-chat-status"><span className="agent-chat-status-dot" /> Prompt capture is ready <span>·</span> Agent replies require a connected chat endpoint</div>
-    <div className="agent-chat-messages" role="log" aria-live="polite" aria-label="Deployment agent conversation">
-      {messages.map((message) => <div className={`agent-chat-message ${message.role}`} key={message.id}>
-        {message.role === 'assistant' && <span className="agent-message-avatar"><Bot size={15} /></span>}
-        <p>{message.text}</p>
-      </div>)}
-      <div ref={messagesEndRef} />
-    </div>
-    <form className="agent-chat-composer" onSubmit={submitPrompt}>
-      <textarea aria-label="Message Decop" placeholder="Describe your deployment prompt…" rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} />
-      <div className="agent-chat-actions">
-        <span className="agent-voice-feedback" role="status">{voiceError || (isListening ? 'Listening… speak now' : 'Enter a prompt or dictate with the microphone')}</span>
-        <div>
-          <button className={`agent-mic-button ${isListening ? 'listening' : ''}`} type="button" aria-label={isListening ? 'Stop voice input' : 'Start voice input'} title={isListening ? 'Stop voice input' : 'Start voice input'} onClick={toggleVoiceInput}>{isListening ? <MicOff size={17} /> : <Mic size={17} />}</button>
-          <button className="agent-send-button" type="submit" aria-label="Send prompt" title="Send prompt" disabled={!draft.trim()}><Send size={16} /></button>
-        </div>
-      </div>
-    </form>
-  </div>
-}
-
-function AgentChatDialog({ onClose, initialPrompt }: { onClose: () => void; initialPrompt?: string }) {
-  return <div className="agent-chat-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
-    <section className="agent-chat-dialog" role="dialog" aria-modal="true" aria-labelledby="agent-chat-title">
-      <header className="agent-chat-dialog-header">
-        <div><span className="panel-kicker">AI ASSISTANCE</span><h2 id="agent-chat-title">Decop</h2></div>
-        <button className="icon-button" type="button" aria-label="Close Decop" onClick={onClose}><X size={18} /></button>
-      </header>
-      <AgentChatPanel initialPrompt={initialPrompt} />
-    </section>
-  </div>
-}
-
-function GovernancePage({ controls, recommendations, summary, loading, demoMode, onDownload, onAskAgent }: {
+function GovernancePage({ controls, recommendations, summary, loading, demoMode, onDownload }: {
   controls: GovernanceControl[]
   recommendations: GovernanceRecommendation[]
   summary: GovernanceSummary
   loading: boolean
   demoMode: boolean
   onDownload: () => void
-  onAskAgent: () => void
 }) {
   return <section className="panel full-panel governance-panel">
-    <div className="governance-heading"><div><div className="panel-kicker">GOVERNANCE &amp; COMPLIANCE</div><h2>Evidence report</h2><p>{demoMode ? 'DEMO DATA: connect live providers to replace seeded examples with actual control evidence.' : 'Operational control evidence from connected providers. This is not a certification or formal audit opinion.'}</p></div><div className="governance-actions"><button className="outline-button small-outline" onClick={onDownload}><Download size={14} /> Download report</button><button className="submit-button" onClick={onAskAgent}><Bot size={15} /> Ask Decop</button></div></div>
+    <div className="governance-heading"><div><div className="panel-kicker">GOVERNANCE &amp; COMPLIANCE</div><h2>Evidence report</h2><p>{demoMode ? 'DEMO DATA: connect live providers to replace seeded examples with actual control evidence.' : 'Operational control evidence from connected providers. This is not a certification or formal audit opinion.'}</p></div><div className="governance-actions"><button className="outline-button small-outline" onClick={onDownload}><Download size={14} /> Download report</button><a className="submit-button" href={agentEndpoint} target="_blank" rel="noopener noreferrer">Open Decop <ArrowUpRight size={14} /></a></div></div>
     <div className="governance-report-meta"><span>Generated {summary.generatedAt}</span><span>{demoMode ? 'DEMO DATA' : 'LIVE PROVIDER DATA'}</span><span>Framework mapping: not configured</span><span>{loading ? 'Refreshing evidence…' : 'Evidence is based on the latest loaded provider data'}</span></div>
     <div className="governance-summary" aria-label="Governance report summary">
       <div><span>Evidence available</span><strong>{summary.evidenceCount}</strong></div>
@@ -499,7 +385,6 @@ function App() {
   const [azureCredentials, setAzureCredentials] = useState({ tenantId: '', clientId: '', subscriptionId: '', clientSecret: '' })
   const [azureResourceConnecting, setAzureResourceConnecting] = useState(false)
   const [generatedPipeline, setGeneratedPipeline] = useState('')
-  const [agentInitialPrompt, setAgentInitialPrompt] = useState('')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const [accountPanel, setAccountPanel] = useState<'Profile' | 'Settings' | 'IAM' | 'AI Agent' | null>(null)
@@ -878,8 +763,8 @@ function App() {
     ? (liveData?.findings || []).map((finding) => ({ title: finding.rule?.description || finding.security_advisory?.summary || finding.secret_type_display_name || finding.secret_type || `${finding.kind} alert`, repo: finding.repo.split('/').at(-1) || finding.repo, severity: normalizeSeverity(finding.rule?.security_severity_level || finding.security_advisory?.severity || (finding.kind === 'Secret scanning' ? 'high' : 'low')), type: finding.kind, age: relativeTime(finding.updated_at || finding.created_at), file: finding.most_recent_instance?.location?.path || finding.manifest_path || 'View alert on GitHub' }))
     : azureConnected ? [] : initialFindings
   const dashboardPullRequests: PullRequestRow[] = [
-    ...(githubConnected ? (liveData?.pullRequests || []).map((pullRequest) => ({ id: pullRequest.id, pullNumber: pullRequest.number, title: pullRequest.title, repo: pullRequest.repo, author: pullRequest.author, initials: pullRequest.author.slice(0, 2).toUpperCase(), branch: pullRequest.branch, checks: 'Status not loaded', time: relativeTime(pullRequest.createdAt), state: githubReviewStates[pullRequest.id] || 'Needs review' as ReviewState, url: pullRequest.htmlUrl, provider: 'GitHub' as const })) : []),
-    ...(azureConnected ? (azureData?.pullRequests || []).map((pullRequest) => ({ id: pullRequest.id, pullNumber: pullRequest.number, title: pullRequest.title, repo: `${pullRequest.project}/${pullRequest.repo}`, author: pullRequest.author, initials: pullRequest.author.slice(0, 2).toUpperCase(), branch: pullRequest.branch, checks: 'Status not loaded', time: relativeTime(pullRequest.createdAt), state: azureReviewStates[`${pullRequest.repositoryId}:${pullRequest.id}`] || 'Needs review' as ReviewState, url: pullRequest.htmlUrl, provider: 'Azure DevOps' as const, projectId: pullRequest.projectId, repositoryId: pullRequest.repositoryId })) : []),
+    ...(githubConnected ? (liveData?.pullRequests || []).filter((pullRequest) => !isAutomatedPullRequest(pullRequest.author, pullRequest.isBot)).map((pullRequest) => ({ id: pullRequest.id, pullNumber: pullRequest.number, title: pullRequest.title, description: pullRequest.description, repo: pullRequest.repo, author: pullRequest.author, initials: pullRequest.author.slice(0, 2).toUpperCase(), branch: pullRequest.branch, checks: 'Status not loaded', time: relativeTime(pullRequest.createdAt), state: githubReviewStates[pullRequest.id] || 'Needs review' as ReviewState, url: pullRequest.htmlUrl, provider: 'GitHub' as const })) : []),
+    ...(azureConnected ? (azureData?.pullRequests || []).filter((pullRequest) => !isAutomatedPullRequest(pullRequest.author, pullRequest.isBot)).map((pullRequest) => ({ id: pullRequest.id, pullNumber: pullRequest.number, title: pullRequest.title, description: pullRequest.description, repo: `${pullRequest.project}/${pullRequest.repo}`, author: pullRequest.author, initials: pullRequest.author.slice(0, 2).toUpperCase(), branch: pullRequest.branch, checks: 'Status not loaded', time: relativeTime(pullRequest.createdAt), state: azureReviewStates[`${pullRequest.repositoryId}:${pullRequest.id}`] || 'Needs review' as ReviewState, url: pullRequest.htmlUrl, provider: 'Azure DevOps' as const, projectId: pullRequest.projectId, repositoryId: pullRequest.repositoryId })) : []),
     ...(!hasLiveProviders ? pullRequests : []),
   ]
   const azureDeploymentSubscriptions = azureResourceManagerConnected && azureResourceInventory
@@ -963,11 +848,6 @@ function App() {
     window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000)
   }
 
-  function askAgentForGovernanceRecommendations() {
-    setAgentInitialPrompt(`Review this governance and compliance evidence. Give prioritized, practical recommendations with owners, verification steps, and any missing evidence. Do not claim certification.\n\n${JSON.stringify(governanceReport, null, 2)}`)
-    setAccountMenuOpen(false)
-    setAccountPanel('AI Agent')
-  }
   const filteredRepositories = dashboardRepositories.filter((repo) => `${repo.name} ${repo.org} ${repo.provider}`.toLowerCase().includes(query.toLowerCase()))
   const filteredFindings = dashboardFindings.filter((finding) => (severityFilter === 'All severity' || finding.severity === severityFilter) && `${finding.title} ${finding.repo} ${finding.type}`.toLowerCase().includes(query.toLowerCase()))
   const chartDates = Array.from({ length: 7 }, (_, index) => {
@@ -1440,13 +1320,13 @@ ${sonarCloudConnected ? `    - task: SonarCloudAnalyze@3
         <div className="sidebar-brand"><span className="brand-mark"><ShieldCheck size={18} /></span><span className="brand-name">DevSecOps Copilot</span><button className="sidebar-close" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)}><X size={18} /></button></div>
         <div className="workspace-switch"><div className="workspace-icon">A</div><div><span className="workspace-label">WORKSPACE</span><strong>Acme Engineering</strong></div><ChevronDown size={15} /></div>
         <div className="nav-caption">WORKSPACE</div>
-        <nav className="side-nav" aria-label="Main navigation">{navItems.map(({ label, icon: Icon }) => <button key={label} className={`nav-item ${section === label ? 'active' : ''}`} onClick={() => { setSection(label); setMobileNavOpen(false); if (label === 'Code Quality' || label === 'Governance') void refreshCodeQuality(); if (label === 'Governance') void loadIamUsers() }}><Icon size={17} /><span>{label}</span>{label === 'Pull requests' && <span className="nav-count">{pendingReviews}</span>}</button>)}</nav>
+        <nav className="side-nav" aria-label="Main navigation">{navItems.map(({ label, icon: Icon }) => <button key={label} className={`nav-item ${section === label ? 'active' : ''}`} onClick={() => { setSection(label); setMobileNavOpen(false); if (label === 'Code Quality' || label === 'Governance') void refreshCodeQuality(); if (label === 'Governance') void loadIamUsers() }}><Icon size={17} /><span>{label}</span>{label === 'Pull requests' && <span className="nav-count" title="Total pull requests">{dashboardPullRequests.length}</span>}</button>)}</nav>
         <div className="nav-caption integrations-caption">CONNECTED SOURCES</div>
         <button className="source-link source-link-action" aria-label={githubConnected ? 'Manage GitHub connection' : 'Connect GitHub'} onClick={() => { setDashboardGithubToken(''); setDashboardGithubError(''); setGithubDialogOpen(true) }}><span className="source-icon github-source"><GitBranch size={15} /></span><span>GitHub</span><span className={`connection-dot ${githubConnected ? '' : 'disconnected-dot'}`} /></button>
         <button className="source-link source-link-action" aria-label={azureConnected ? 'Manage Azure DevOps connection' : 'Connect Azure DevOps'} onClick={() => { setDashboardAzureOrganization(azureOrganization); setDashboardAzureToken(''); setDashboardAzureError(''); setAzureDialogOpen(true) }}><span className="source-icon azure-source"><Cloud size={15} /></span><span>Azure DevOps</span><span className={`connection-dot ${azureConnected ? '' : 'disconnected-dot'}`} /></button>
         <button className="source-link source-link-action" aria-label={sonarCloudConnected ? 'Manage SonarCloud connection' : 'Connect SonarCloud'} onClick={() => { setSonarCloudConnectError(''); setSonarCloudDialogOpen(true) }}><span className="source-icon sonarcloud-source"><Activity size={15} /></span><span>SonarCloud</span><span className={`connection-dot ${sonarCloudConnected ? '' : 'disconnected-dot'}`} /></button>
         <div className="nav-caption integrations-caption">AI ASSISTANCE</div>
-        <button className="source-link source-link-action" aria-label="Open Decop" onClick={() => { setAccountMenuOpen(false); setAgentInitialPrompt(''); setAccountPanel('AI Agent') }}><span className="source-icon azure-source"><Activity size={15} /></span><span>Decop</span><ChevronRight size={14} /></button>
+        <a className="source-link source-link-action" aria-label="Open Decop" href={agentEndpoint} target="_blank" rel="noopener noreferrer" style={{ textDecoration: 'none' }}><span className="source-icon azure-source"><Activity size={15} /></span><span>Decop</span><ArrowUpRight size={14} /></a>
         <div className="sidebar-bottom"><button className="help-link"><CircleHelp size={16} /> Help center <ArrowUpRight size={13} /></button><div className="profile"><button className="profile-trigger" aria-label="Open account menu" aria-expanded={accountMenuOpen} onClick={() => { setNotificationsOpen(false); setAccountMenuOpen((open) => !open) }}><div className="profile-avatar">{user.slice(0, 1).toUpperCase()}</div><div className="profile-info"><strong>{user}</strong><span>{githubConnected && azureConnected ? 'GitHub + Azure account' : githubConnected ? 'GitHub account' : azureConnected ? 'Azure DevOps account' : 'DevSecOps Copilot account'}</span></div><ChevronRight size={14} /></button><button className="icon-button logout-button" title="Sign out" aria-label="Sign out" onClick={signOut}><LogOut size={16} /></button></div></div>
       </aside>
       {mobileNavOpen && <button className="nav-scrim" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />}
@@ -1462,7 +1342,7 @@ ${sonarCloudConnected ? `    - task: SonarCloudAnalyze@3
           {githubConnected && liveData && <div className="live-caption"><span className="connection-dot" /> GitHub synced {relativeTime(liveData.syncedAt)} · security alerts checked in {liveData.scannedRepositoryCount} of {liveData.totalRepositoryCount} repositories</div>}
           {azureConnected && azureData && <div className="live-caption"><span className="connection-dot" /> Azure DevOps · {azureData.organization} · synced {relativeTime(azureData.syncedAt)} · {azureData.projects.length} projects{azureData.unavailable.length ? ` · ${azureData.unavailable.join('; ')}` : ''}</div>}
           {notice && <div className="toast" role="status"><Check size={16} />{notice}<button className="icon-button" aria-label="Dismiss notification" onClick={() => setNotice('')}><X size={15} /></button></div>}
-          {section === 'Governance' && <GovernancePage controls={governanceControls} recommendations={governanceRecommendations} summary={governanceSummary} loading={codeQualityLoading || iamLoading} demoMode={!hasLiveProviders} onDownload={downloadGovernanceReport} onAskAgent={askAgentForGovernanceRecommendations} />}
+          {section === 'Governance' && <GovernancePage controls={governanceControls} recommendations={governanceRecommendations} summary={governanceSummary} loading={codeQualityLoading || iamLoading} demoMode={!hasLiveProviders} onDownload={downloadGovernanceReport} />}
           {section === 'Code Quality' && <section className="panel full-panel code-quality-panel">
             <div className="panel-heading"><div><div className="panel-kicker">GITHUB CODE SCANNING</div><h2>Code quality results</h2></div><button className="outline-button small-outline" onClick={() => void refreshCodeQuality()} disabled={!githubConnected || codeQualityLoading}><Activity size={14} />{codeQualityLoading ? 'Refreshing…' : 'Refresh results'}</button></div>
             {!githubConnected ? <div className="empty-state">Connect GitHub to load CodeQL workflow runs and code-scanning alerts.<button className="outline-button small-outline" onClick={() => setGithubDialogOpen(true)}>Connect GitHub</button></div> : <>
@@ -1502,11 +1382,10 @@ ${sonarCloudConnected ? `    - task: SonarCloudAnalyze@3
           </>}
           {section === 'Repositories' && <section className="panel full-panel"><div className="table-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search repositories" placeholder="Search repositories" value={query} onChange={(event) => setQuery(event.target.value)} /></div><span className="result-count">{filteredRepositories.length} repositories</span></div>{hasLiveProviders && (githubConnected && liveDataLoading || azureConnected && azureDataLoading) && !liveData && !azureData ? <div className="empty-state">Loading repositories from connected providers…</div> : filteredRepositories.length ? <RepositoryTable rows={filteredRepositories} /> : <div className="empty-state">No repositories returned for the connected sources.</div>}</section>}
           {section === 'Findings' && <section className="panel full-panel"><div className="table-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search findings" placeholder="Search findings or repositories" value={query} onChange={(event) => setQuery(event.target.value)} /></div><select aria-label="Filter by severity" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option>All severity</option><option>Critical</option><option>High</option><option>Medium</option><option>Low</option></select><span className="result-count">{filteredFindings.length} findings</span></div><div className="data-table finding-table"><div className="table-head finding-table-row"><span>FINDING</span><span>SEVERITY</span><span>TYPE</span><span>REPOSITORY</span><span>DETECTED</span></div>{filteredFindings.map((finding) => <div className="table-row finding-table-row" key={`${finding.repo}-${finding.title}`}><span className="table-main"><span className={`severity-mark ${finding.severity.toLowerCase()}`}><AlertTriangle size={14} /></span><span><strong>{finding.title}</strong><small>{finding.file}</small></span></span><span><span className={`severity-pill ${finding.severity.toLowerCase()}`}>{finding.severity}</span></span><span className="muted-cell">{finding.type}</span><span className="repo-cell"><Code2 size={14} />{finding.repo}</span><span className="muted-cell">{finding.age}</span></div>)}</div>{hasLiveProviders && !githubConnected && <div className="empty-state">Azure DevOps repositories are live. Azure security alert ingestion is not configured.</div>}{githubConnected && liveData && filteredFindings.length === 0 && <div className="empty-state">No open GitHub security alerts were returned for this filter.</div>}</section>}
-          {section === 'Pull requests' && <section className="panel full-panel"><div className="table-toolbar"><div className="review-summary"><span className="review-dot" /> {pendingReviews} need review <span>·</span> {dashboardPullRequests.length - pendingReviews} decided</div><button className={`outline-button small-outline ${liveDataLoading || azureDataLoading ? 'scan-cancel-button' : ''}`} onClick={() => { if (liveDataLoading || azureDataLoading) { cancelScans(); return } if (githubConnected) void refreshLiveData(); if (azureConnected) void refreshAzureData(); if (!hasLiveProviders) setNotice('Pull request list refreshed.') }}><Activity size={14} /> {liveDataLoading || azureDataLoading ? 'Cancel scan' : 'Scan now'}</button></div><PullRequestTable pullRequests={dashboardPullRequests} onDecision={decidePullRequest} showDescription /></section>}
+          {section === 'Pull requests' && <section className="panel full-panel"><div className="table-toolbar"><div className="review-summary"><span className="review-dot" /> {dashboardPullRequests.length} total <span>·</span> {pendingReviews} need review <span>·</span> {dashboardPullRequests.length - pendingReviews} decided{!hasLiveProviders ? ' · demo data' : ''}</div><button className={`outline-button small-outline ${liveDataLoading || azureDataLoading ? 'scan-cancel-button' : ''}`} onClick={() => { if (liveDataLoading || azureDataLoading) { cancelScans(); return } if (githubConnected) void refreshLiveData(); if (azureConnected) void refreshAzureData(); if (!hasLiveProviders) setNotice('A fresh demo pull-request list was loaded.') }}><Activity size={14} /> {liveDataLoading || azureDataLoading ? 'Cancel scan' : 'Refresh live list'}</button></div>{dashboardPullRequests.length ? <PullRequestTable pullRequests={dashboardPullRequests} onDecision={decidePullRequest} showDescription /> : (liveDataLoading || azureDataLoading) ? <div className="empty-state">Loading live pull requests…</div> : <div className="empty-state">No active pull requests were returned by the connected sources.</div>}</section>}
           <footer className="page-footer"><span><span className={`connection-dot ${hasLiveProviders ? '' : 'disconnected-dot'}`} /> {githubConnected && azureConnected ? `GitHub + Azure live data · GitHub ${relativeTime(liveData?.syncedAt)} · Azure ${relativeTime(azureData?.syncedAt)}` : githubConnected ? `GitHub live data · Last synced ${relativeTime(liveData?.syncedAt)}` : azureConnected ? `Azure DevOps live data · Last synced ${relativeTime(azureData?.syncedAt)}` : `Demo data · Local time ${formatLocalTime(clockNow)}`}</span><span>DevSecOps Copilot <b>v0.1.0</b></span></footer>
         </div>
       </main>
-      {accountPanel === 'AI Agent' && <AgentChatDialog initialPrompt={agentInitialPrompt} onClose={() => { setAccountPanel(null); setAgentInitialPrompt('') }} />}
       {githubDialogOpen && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setGithubDialogOpen(false) }}><section className="account-dialog github-connect-dialog" role="dialog" aria-modal="true" aria-labelledby="github-dialog-title"><header><div><span className="panel-kicker">CONNECTED SOURCES</span><h2 id="github-dialog-title">{githubConnected ? 'GitHub connection' : 'Connect GitHub'}</h2></div><button className="icon-button" aria-label="Close GitHub connection dialog" onClick={() => setGithubDialogOpen(false)}><X size={18} /></button></header><div className="github-connection-body">{githubConnected && <div className="github-connected-status"><span className="connection-dot" /><span><strong>Connected as {user}</strong><small>{liveDataLoading ? 'Fetching repositories and pull requests…' : liveData ? `${liveData.totalRepositoryCount} repositories · ${liveData.pullRequests.length} open pull requests` : 'Connection is active'}</small></span><button className="link-button" onClick={() => liveDataLoading ? cancelScans() : void refreshLiveData()}>{liveDataLoading ? 'Cancel scan' : 'Scan now'}</button></div>}<p>Enter a GitHub personal access token to verify your account and load repositories and pull requests into this dashboard.</p><form className="dashboard-pat-form" onSubmit={connectDashboardGitHub}><label htmlFor="dashboard-github-pat">Personal access token</label><input id="dashboard-github-pat" type="password" autoComplete="off" spellCheck={false} required value={dashboardGithubToken} onChange={(event) => setDashboardGithubToken(event.target.value)} placeholder="github_pat_…" /><small>Token is sent to the backend for verification and is not saved in browser storage.</small><small>Repository metadata and pull request read access are needed. Security alert permissions are optional; pull request write access is needed to submit reviews.</small>{dashboardGithubError && <span className="pat-error" role="alert">{dashboardGithubError}</span>}<button className="submit-button" type="submit" disabled={dashboardGithubConnecting}>{dashboardGithubConnecting ? 'Verifying and loading…' : githubConnected ? 'Reconnect GitHub' : 'Verify and connect'} <ArrowRight size={16} /></button></form></div><footer><button className="outline-button" onClick={() => setGithubDialogOpen(false)}>Done</button></footer></section></div>}
       {azureDialogOpen && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setAzureDialogOpen(false) }}><section className="account-dialog github-connect-dialog" role="dialog" aria-modal="true" aria-labelledby="azure-dialog-title"><header><div><span className="panel-kicker">CONNECTED SOURCES</span><h2 id="azure-dialog-title">{azureConnected ? 'Azure DevOps connection' : 'Connect Azure DevOps'}</h2></div><button className="icon-button" aria-label="Close Azure DevOps connection dialog" onClick={() => setAzureDialogOpen(false)}><X size={18} /></button></header><div className="github-connection-body">{azureConnected && <div className="github-connected-status"><span className="connection-dot" /><span><strong>Connected to {azureOrganization}</strong><small>{azureDataLoading ? 'Fetching projects, repositories, and pull requests…' : azureData ? `${azureData.projects.length} projects · ${azureData.totalRepositoryCount} repositories · ${azureData.pullRequests.length} open pull requests` : 'Connection is active'}</small></span><button className="link-button" onClick={() => azureDataLoading ? cancelScans() : void refreshAzureData()}>{azureDataLoading ? 'Cancel scan' : 'Scan now'}</button></div>}<p>Enter your Azure DevOps organization and a personal access token. The token is verified by the backend and is never saved in browser storage.</p><form className="dashboard-pat-form" onSubmit={connectDashboardAzure}><label htmlFor="azure-organization">Organization</label><input id="azure-organization" type="text" autoComplete="organization" required value={dashboardAzureOrganization} onChange={(event) => setDashboardAzureOrganization(event.target.value)} placeholder="your-organization" /><label htmlFor="azure-pat">Personal access token</label><input id="azure-pat" type="password" autoComplete="off" spellCheck={false} required value={dashboardAzureToken} onChange={(event) => setDashboardAzureToken(event.target.value)} placeholder="Paste Azure DevOps PAT" /><small>Grant Code: Read to list projects, repositories, and pull requests. Code: Read & write enables pull-request review votes.</small>{dashboardAzureError && <span className="pat-error" role="alert">{dashboardAzureError}</span>}<button className="submit-button" type="submit" disabled={dashboardAzureConnecting}>{dashboardAzureConnecting ? 'Verifying and loading…' : azureConnected ? 'Reconnect Azure DevOps' : 'Verify and connect'} <ArrowRight size={16} /></button></form>{azureConnected && <button className="azure-disconnect-button" onClick={() => void disconnectAzure()}>Disconnect Azure DevOps</button>}</div><footer><button className="outline-button" onClick={() => setAzureDialogOpen(false)}>Done</button></footer></section></div>}
       {accountPanel && <div className="account-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setAccountPanel(null) }}><section className="account-dialog" role="dialog" aria-modal="true" aria-labelledby="account-dialog-title"><header><div><span className="panel-kicker">ACCOUNT</span><h2 id="account-dialog-title">{accountPanel}</h2></div><button className="icon-button" aria-label="Close account dialog" onClick={() => setAccountPanel(null)}><X size={18} /></button></header>{accountPanel === 'Profile' ? <div className="profile-details"><div className="profile-hero"><span className="profile-avatar large-avatar">{user.slice(0, 1).toUpperCase()}</span><div><strong>{user}</strong><small>{githubConnected && azureConnected ? 'GitHub and Azure DevOps connected' : githubConnected ? 'GitHub-connected account' : azureConnected ? `Azure DevOps · ${azureOrganization}` : 'DevSecOps Copilot account'}</small></div></div><dl><div><dt>Display name</dt><dd>{user}</dd></div><div><dt>Account type</dt><dd>{githubConnected && azureConnected ? 'GitHub + Azure PATs' : githubConnected ? 'GitHub personal access token' : azureConnected ? 'Azure DevOps personal access token' : 'Username and password'}</dd></div><div><dt>Workspace</dt><dd>Acme Engineering</dd></div><div><dt>Role</dt><dd>Security lead</dd></div><div><dt>Session</dt><dd>Active</dd></div></dl></div> : accountPanel === 'IAM' ? <div className="iam-panel"><div className="iam-toolbar"><strong>Identity &amp; Access Management</strong><button className="link-button" onClick={() => void loadIamUsers()}>{iamLoading ? 'Loading…' : 'Refresh'}</button></div>{iamError && <div className="data-warning" role="alert"><AlertTriangle size={15} />{iamError}</div>}<div className="iam-list">{iamUsers.map((entry) => {
@@ -1550,7 +1429,7 @@ ${sonarCloudConnected ? `    - task: SonarCloudAnalyze@3
       </div>
     </div>
   )
-})}</div>{!iamLoading && iamUsers.length === 0 && <div className="empty-state">No users found.</div>}</div> : accountPanel === 'AI Agent' ? <div className="agent-panel"><div className="agent-header"><div><span className="panel-kicker">AI AGENT</span><strong>Deployment workflow generator</strong><a className="outline-button small-outline" href="https://copilotstudio.preview.microsoft.com/environments/21b3e4d4-ecd6-ee94-9c57-01e57edbb010/agents/e0904bdb-8c90-4378-93f0-c5083e97e110?shareRef=8af792c4fd5647c3bfa7005410c1i75p" target="_blank" rel="noopener noreferrer">Open in Copilot Studio <ArrowUpRight size={14} /></a></div></div>
+})}</div>{!iamLoading && iamUsers.length === 0 && <div className="empty-state">No users found.</div>}</div> : accountPanel === 'AI Agent' ? <div className="agent-panel"><div className="agent-header"><div><span className="panel-kicker">AI AGENT</span><strong>Deployment workflow generator</strong><a className="outline-button small-outline" href={agentEndpoint} target="_blank" rel="noopener noreferrer">Open in Azure AI <ArrowUpRight size={14} /></a></div></div>
 <div className="azure-resource-connection">
   <div className="azure-resource-toolbar">
     <div><strong>{azureResourceManagerConnected ? azureSubscriptionName : 'Azure subscription'}</strong><small>{azureResourceManagerConnected ? `${azureResourceInventory?.resources.length ?? 0} live resources` : 'Connect a service principal to load live resources'}</small></div>
@@ -1607,7 +1486,7 @@ function PullRequestTable({ pullRequests, onDecision, showDescription = false }:
       <div className="pr-main">
         <div className="pr-title-line"><strong>{pullRequest.url ? <a className="pr-title-link" href={pullRequest.url} target="_blank" rel="noreferrer">{pullRequest.title}</a> : pullRequest.title}</strong><span className="pr-number">#{pullRequest.pullNumber || pullRequest.id}</span></div>
         <div className="pr-meta"><span className="pr-repo"><Code2 size={13} />{pullRequest.repo}</span><span className="meta-separator">·</span><span className="branch-label"><GitBranch size={13} />{pullRequest.branch}</span><span className="meta-separator">·</span><span>by {pullRequest.author}</span><span className="meta-separator">·</span><span>{pullRequest.time}</span></div>
-        {showDescription && <div className="pr-checks"><span className={checkClass}>{pullRequest.checks}</span><span className={`pr-state ${pullRequest.state.toLowerCase().replaceAll(' ', '-')}`}>{pullRequest.state}</span></div>}
+        {showDescription && <><div className="pr-checks"><span className={checkClass}>{pullRequest.checks}</span><span className={`pr-state ${pullRequest.state.toLowerCase().replaceAll(' ', '-')}`}>{pullRequest.state}</span></div><p className="pr-description">{pullRequest.description?.trim() || 'No description provided.'}</p></>}
       </div>
       <div className="pr-actions"><span className={checkClass}>{pullRequest.checks}</span>{pullRequest.state === 'Needs review' ? <><button className="approve-button" onClick={() => onDecision(pullRequest.id, 'Approved', pullRequest.repo, pullRequest.pullNumber, pullRequest.provider, pullRequest.projectId, pullRequest.repositoryId)} title="Approve pull request"><Check size={14} /> Approve</button><button className="decline-button" onClick={() => onDecision(pullRequest.id, 'Changes requested', pullRequest.repo, pullRequest.pullNumber, pullRequest.provider, pullRequest.projectId, pullRequest.repositoryId)} title="Request changes"><XCircle size={14} /></button></> : <span className={`pr-state ${pullRequest.state.toLowerCase().replaceAll(' ', '-')}`}>{pullRequest.state === 'Approved' ? <Check size={13} /> : <XCircle size={13} />}{pullRequest.state}</span>}</div>
     </article>
